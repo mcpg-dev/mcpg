@@ -256,7 +256,11 @@ pub fn router(state: AppState, health_path: &str, mcp_path: &str) -> Router {
                 mcp_path.trim_end_matches('/'),
                 discovery::SERVER_CARD_SUFFIX
             ),
-            get(discovery::server_card_handler),
+            get(discovery::server_card_handler).options(discovery::public_document_preflight),
+        )
+        .route(
+            discovery::AI_CATALOG_PATH,
+            get(discovery::ai_catalog_handler).options(discovery::public_document_preflight),
         );
 
     // Kept for the canonical-host exemption list below: the metrics endpoint is
@@ -484,10 +488,18 @@ pub fn router(state: AppState, health_path: &str, mcp_path: &str) -> Router {
     // non-browser gateway pays nothing.
     if let Some(cors_cfg) = config.gateway.server.cors.clone() {
         let cors_cfg = std::sync::Arc::new(cors_cfg);
+        let public: std::sync::Arc<[String]> =
+            discovery::public_document_paths(&mcp_path_owned).into();
         router = router.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
                 let cors_cfg = cors_cfg.clone();
-                async move { cors::cors_layer(cors_cfg, req, next).await }
+                let public = public.clone();
+                async move {
+                    if public.iter().any(|p| p == req.uri().path()) {
+                        return next.run(req).await;
+                    }
+                    cors::cors_layer(cors_cfg, req, next).await
+                }
             },
         ));
     }

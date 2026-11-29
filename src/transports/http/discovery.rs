@@ -548,7 +548,208 @@ pub(crate) fn server_card(
     if let Some(title) = card_text(identity.title.as_deref()) {
         card["title"] = serde_json::json!(title);
     }
+    if let Some(website) = identity.website_url.as_deref().filter(|u| is_web_url(u)) {
+        card["websiteUrl"] = serde_json::json!(website);
+    }
+    let icons: Vec<serde_json::Value> = identity
+        .icons
+        .iter()
+        .flatten()
+        .filter_map(card_icon)
+        .collect();
+    if !icons.is_empty() {
+        card["icons"] = serde_json::Value::Array(icons);
+    }
     Some(card)
+}
+
+/// An absolute `http` or `https` URL.
+fn is_web_url(text: &str) -> bool {
+    url::Url::parse(text).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+}
+
+/// `icon` as a Server Card `Icon`; `None` when the card schema refuses it:
+/// a `src` that is not a web URL or a `data:` URI, a size that is not `WxH`
+/// or `any`, or a theme other than `dark` or `light`.
+fn card_icon(icon: &crate::config::BackendIconConfig) -> Option<serde_json::Value> {
+    if !(is_web_url(&icon.src) || icon.src.starts_with("data:")) {
+        return None;
+    }
+    let size_ok = |s: &String| {
+        s == "any"
+            || s.split_once('x').is_some_and(|(w, h)| {
+                !w.is_empty()
+                    && !h.is_empty()
+                    && w.bytes().all(|b| b.is_ascii_digit())
+                    && h.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
+    if icon.sizes.iter().flatten().any(|s| !size_ok(s)) {
+        return None;
+    }
+    if icon
+        .theme
+        .as_deref()
+        .is_some_and(|t| t != "dark" && t != "light")
+    {
+        return None;
+    }
+    let mut out = serde_json::json!({ "src": icon.src });
+    if let Some(mime_type) = &icon.mime_type {
+        out["mimeType"] = serde_json::json!(mime_type);
+    }
+    if let Some(sizes) = icon.sizes.as_ref().filter(|s| !s.is_empty()) {
+        out["sizes"] = serde_json::json!(sizes);
+    }
+    if let Some(theme) = &icon.theme {
+        out["theme"] = serde_json::json!(theme);
+    }
+    Some(out)
+}
+
+/// Where a domain publishes its AI Catalog (RFC 8615).
+pub(crate) const AI_CATALOG_PATH: &str = "/.well-known/ai-catalog.json";
+/// The media type an AI Catalog is served as.
+pub(crate) const AI_CATALOG_MEDIA_TYPE: &str = "application/ai-catalog+json";
+/// The catalog `specVersion` of the Server Card discovery document.
+pub(crate) const AI_CATALOG_SPEC_VERSION: &str = "1.0";
+
+/// The catalog identifier of a card `name`: `com.example/weather` is
+/// `urn:air:example.com:mcp:weather`, the reverse-DNS namespace read back as
+/// the publisher's domain.
+pub(crate) fn ai_catalog_identifier(card_name: &str) -> String {
+    let (namespace, server) = card_name.split_once('/').unwrap_or((card_name, ""));
+    let publisher: Vec<&str> = namespace.split('.').rev().collect();
+    format!("urn:air:{}:mcp:{server}", publisher.join("."))
+}
+
+/// This host's AI Catalog: one entry, the Server Card of the MCP endpoint.
+/// `None` when the gateway serves no card.
+pub(crate) fn ai_catalog(config: &crate::config::AppConfig) -> Option<serde_json::Value> {
+    let card = server_card(config, serde_json::Map::new())?;
+    let mcp_url = card["remotes"][0]["url"].as_str()?.trim_end_matches('/');
+    let name = card["name"].as_str()?;
+    let mut entry = serde_json::json!({
+        "identifier": ai_catalog_identifier(name),
+        "type": SERVER_CARD_MEDIA_TYPE,
+        "url": format!("{mcp_url}{SERVER_CARD_SUFFIX}"),
+    });
+    if let Some(title) = card.get("title") {
+        entry["displayName"] = title.clone();
+    }
+    entry["description"] = card["description"].clone();
+    entry["version"] = card["version"].clone();
+    Some(serde_json::json!({
+        "specVersion": AI_CATALOG_SPEC_VERSION,
+        "entries": [entry],
+    }))
+}
+
+/// How long a client may reuse a discovery document. Short, because the
+/// card carries the webhook signing keys, which rotate; the `ETag` makes a
+/// refetch after that cheap.
+const DISCOVERY_MAX_AGE_SECS: u32 = 300;
+
+/// Paths whose discovery documents are public to every origin. The
+/// `server.cors` layer leaves them alone: its origin list is for the MCP
+/// endpoint, and a listed-origins-only card is one no other page can read.
+pub(crate) fn public_document_paths(mcp_path: &str) -> Vec<String> {
+    vec![
+        format!("{}{SERVER_CARD_SUFFIX}", mcp_path.trim_end_matches('/')),
+        AI_CATALOG_PATH.to_owned(),
+    ]
+}
+
+/// The CORS headers of a public discovery document.
+fn public_cors(headers: &mut axum::http::HeaderMap) {
+    use axum::http::{HeaderValue, header};
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("Content-Type, If-None-Match"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("ETag"),
+    );
+}
+
+/// The preflight answer of a public discovery document.
+pub(crate) async fn public_document_preflight() -> Response {
+    let mut response = axum::http::StatusCode::NO_CONTENT.into_response();
+    public_cors(response.headers_mut());
+    response
+}
+
+/// Whether an `If-None-Match` value names `etag`; weak and strong forms of
+/// one tag match, as RFC 9110 has `If-None-Match` compare weakly.
+fn etag_matches(if_none_match: &str, etag: &str) -> bool {
+    let bare = |t: &str| t.trim().trim_start_matches("W/").to_owned();
+    let etag = bare(etag);
+    if_none_match
+        .split(',')
+        .any(|t| t.trim() == "*" || bare(t) == etag)
+}
+
+/// `document` as `media_type`, with the public CORS headers, a
+/// `Cache-Control`, and an `ETag` of its bytes; `304` when the request's
+/// `If-None-Match` already names it.
+fn public_document(
+    request: &axum::http::HeaderMap,
+    media_type: &'static str,
+    document: &serde_json::Value,
+) -> Response {
+    use axum::http::{HeaderValue, StatusCode, header};
+    use sha2::Digest as _;
+    let body = serde_json::to_vec(document).unwrap_or_default();
+    let etag = format!("\"{}\"", &hex::encode(sha2::Sha256::digest(&body))[..32]);
+    let not_modified = request
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| etag_matches(v, &etag));
+    let mut response = if not_modified {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (
+            [(header::CONTENT_TYPE, HeaderValue::from_static(media_type))],
+            body,
+        )
+            .into_response()
+    };
+    let headers = response.headers_mut();
+    public_cors(headers);
+    if let Ok(value) = HeaderValue::from_str(&etag) {
+        headers.insert(header::ETAG, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&format!("public, max-age={DISCOVERY_MAX_AGE_SECS}")) {
+        headers.insert(header::CACHE_CONTROL, value);
+    }
+    response
+}
+
+/// `GET /.well-known/ai-catalog.json`: the domain-level index that points a
+/// client knowing only this host's name at its Server Card. `404` while the
+/// gateway serves no card.
+pub(crate) async fn ai_catalog_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let config = state.config.load();
+    match ai_catalog(&config) {
+        Some(catalog) => public_document(&headers, AI_CATALOG_MEDIA_TYPE, &catalog),
+        None => (
+            axum::http::StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no public URL of the MCP endpoint is configured" })),
+        )
+            .into_response(),
+    }
 }
 
 /// `GET {mcp_path}/server-card`: this gateway's Server Card. While MCP
@@ -559,6 +760,7 @@ pub(crate) fn server_card(
 /// of the MCP endpoint is known.
 pub(crate) async fn server_card_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
+    headers: axum::http::HeaderMap,
 ) -> Response {
     let config = state.config.load();
     let runtime = state.runtime.load_full();
@@ -580,14 +782,7 @@ pub(crate) async fn server_card_handler(
         }
     }
     match server_card(&config, extensions_info) {
-        Some(card) => (
-            [
-                (axum::http::header::CONTENT_TYPE, SERVER_CARD_MEDIA_TYPE),
-                (axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
-            ],
-            Json(card),
-        )
-            .into_response(),
+        Some(card) => public_document(&headers, SERVER_CARD_MEDIA_TYPE, &card),
         None => (
             axum::http::StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "no public URL of the MCP endpoint is configured" })),

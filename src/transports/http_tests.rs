@@ -5464,6 +5464,229 @@ async fn cors_answers_preflight_for_listed_origins_only() {
     );
 }
 
+/// A config whose MCP endpoint has a public URL, with `server.cors` listing
+/// one origin.
+fn server_card_config() -> AppConfig {
+    let mut config = AppConfig::default();
+    config.gateway.server.canonical_url = Some("https://gw.example".to_owned());
+    config.gateway.server.cors = Some(crate::config::CorsConfig {
+        allowed_origins: vec!["https://app.example.com".to_owned()],
+        allowed_headers: vec!["content-type".to_owned()],
+        expose_headers: vec![],
+        max_age_secs: 600,
+        allow_credentials: false,
+    });
+    config
+}
+
+fn discovery_get(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
+    let mut req = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header("host", "gw.example");
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    req.body(Body::empty()).expect("request")
+}
+
+/// The Server Card is public: any origin reads it, whatever `server.cors`
+/// lists, with the CORS, caching and `ETag` headers the card specification
+/// sets, and a `304` for a client that already holds it.
+#[tokio::test]
+async fn the_server_card_is_public_cacheable_and_revalidated() {
+    let app = router(
+        finish_app_state(server_card_config(), default_test_runtime()),
+        "/health",
+        "/mcp",
+    );
+    let card = app
+        .clone()
+        .oneshot(discovery_get(
+            "/mcp/server-card",
+            &[
+                ("origin", "https://unlisted.example"),
+                ("accept", "application/mcp-server-card+json"),
+            ],
+        ))
+        .await
+        .expect("response");
+    assert_eq!(card.status(), StatusCode::OK);
+    let h = card.headers().clone();
+    assert_eq!(h[header::CONTENT_TYPE], "application/mcp-server-card+json");
+    assert_eq!(h["access-control-allow-origin"], "*");
+    assert_eq!(h["access-control-allow-methods"], "GET");
+    assert_eq!(
+        h["access-control-allow-headers"],
+        "Content-Type, If-None-Match"
+    );
+    assert_eq!(h["access-control-expose-headers"], "ETag");
+    assert!(
+        h[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .starts_with("public, max-age=")
+    );
+    let etag = h[header::ETAG].to_str().unwrap().to_owned();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+    let body = response_json(card).await;
+    assert_eq!(body["remotes"][0]["url"], "https://gw.example/mcp");
+
+    let weak = format!("W/{etag}");
+    for held in [etag.as_str(), weak.as_str(), "\"other\", *"] {
+        let again = app
+            .clone()
+            .oneshot(discovery_get(
+                "/mcp/server-card",
+                &[("if-none-match", held)],
+            ))
+            .await
+            .expect("response");
+        assert_eq!(again.status(), StatusCode::NOT_MODIFIED, "{held}");
+        assert_eq!(again.headers()[header::ETAG], etag.as_str());
+        assert_eq!(again.headers()["access-control-allow-origin"], "*");
+    }
+    let changed = app
+        .clone()
+        .oneshot(discovery_get(
+            "/mcp/server-card",
+            &[("if-none-match", "\"other\"")],
+        ))
+        .await
+        .expect("response");
+    assert_eq!(changed.status(), StatusCode::OK);
+
+    let preflight = Request::builder()
+        .method("OPTIONS")
+        .uri("/mcp/server-card")
+        .header("host", "gw.example")
+        .header("origin", "https://unlisted.example")
+        .header("access-control-request-method", "GET")
+        .header("access-control-request-headers", "if-none-match")
+        .body(Body::empty())
+        .expect("request");
+    let preflight = app.clone().oneshot(preflight).await.expect("response");
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(preflight.headers()["access-control-allow-origin"], "*");
+    assert!(
+        preflight.headers()["access-control-allow-headers"]
+            .to_str()
+            .unwrap()
+            .contains("If-None-Match")
+    );
+
+    // The MCP endpoint itself keeps the listed-origins rule.
+    let mcp_preflight = Request::builder()
+        .method("OPTIONS")
+        .uri("/mcp")
+        .header("host", "gw.example")
+        .header("origin", "https://unlisted.example")
+        .header("access-control-request-method", "POST")
+        .body(Body::empty())
+        .expect("request");
+    let mcp_preflight = app.oneshot(mcp_preflight).await.expect("response");
+    assert!(
+        mcp_preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none()
+    );
+}
+
+/// `/.well-known/ai-catalog.json` points a client that knows only the host
+/// name at the Server Card; with no public URL of the MCP endpoint there is
+/// neither a card nor a catalog.
+#[tokio::test]
+async fn the_ai_catalog_points_at_the_server_card() {
+    let mut config = server_card_config();
+    config.mcp.registry.name = "com.example/weather".to_owned();
+    config.mcp.server_info.title = Some("Weather".to_owned());
+    let app = router(
+        finish_app_state(config, default_test_runtime()),
+        "/health",
+        "/mcp",
+    );
+    let catalog = app
+        .clone()
+        .oneshot(discovery_get("/.well-known/ai-catalog.json", &[]))
+        .await
+        .expect("response");
+    assert_eq!(catalog.status(), StatusCode::OK);
+    assert_eq!(
+        catalog.headers()[header::CONTENT_TYPE],
+        "application/ai-catalog+json"
+    );
+    assert_eq!(catalog.headers()["access-control-allow-origin"], "*");
+    assert!(catalog.headers().contains_key(header::ETAG));
+    let body = response_json(catalog).await;
+    assert_eq!(body["specVersion"], "1.0");
+    let entry = &body["entries"][0];
+    assert_eq!(entry["identifier"], "urn:air:example.com:mcp:weather");
+    assert_eq!(entry["type"], "application/mcp-server-card+json");
+    assert_eq!(entry["url"], "https://gw.example/mcp/server-card");
+    assert_eq!(entry["displayName"], "Weather");
+    assert_eq!(body["entries"].as_array().unwrap().len(), 1);
+
+    let unpublished = router(
+        finish_app_state(AppConfig::default(), default_test_runtime()),
+        "/health",
+        "/mcp",
+    );
+    for uri in ["/.well-known/ai-catalog.json", "/mcp/server-card"] {
+        let response = unpublished
+            .clone()
+            .oneshot(discovery_get(uri, &[]))
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+/// The card takes `mcp.server_info.website_url` and the icons the card
+/// schema admits; an icon it refuses is left out, not sent broken.
+#[test]
+fn the_server_card_carries_the_website_and_the_valid_icons() {
+    use crate::config::BackendIconConfig;
+    let icon = |src: &str, sizes: Option<&[&str]>, theme: Option<&str>| BackendIconConfig {
+        src: src.to_owned(),
+        mime_type: Some("image/png".to_owned()),
+        sizes: sizes.map(|s| s.iter().map(|x| (*x).to_owned()).collect()),
+        theme: theme.map(str::to_owned),
+    };
+    let mut config = AppConfig::default();
+    config.gateway.server.canonical_url = Some("https://gw.example".to_owned());
+    config.mcp.server_info.website_url = Some("https://example.com/docs".to_owned());
+    config.mcp.server_info.icons = Some(vec![
+        icon(
+            "https://example.com/icon.png",
+            Some(&["48x48", "any"]),
+            Some("dark"),
+        ),
+        icon("data:image/png;base64,AAAA", None, None),
+        icon("file:///etc/passwd", None, None),
+        icon("https://example.com/a.png", Some(&["big"]), None),
+        icon("https://example.com/b.png", None, Some("sepia")),
+    ]);
+    let card =
+        crate::transports::http::discovery::server_card(&config, serde_json::Map::new()).unwrap();
+    assert_eq!(card["websiteUrl"], "https://example.com/docs");
+    assert_eq!(
+        card["icons"],
+        serde_json::json!([
+            {"src": "https://example.com/icon.png", "mimeType": "image/png",
+             "sizes": ["48x48", "any"], "theme": "dark"},
+            {"src": "data:image/png;base64,AAAA", "mimeType": "image/png"}
+        ])
+    );
+
+    config.mcp.server_info.website_url = Some("javascript:alert(1)".to_owned());
+    config.mcp.server_info.icons = Some(vec![icon("ftp://example.com/x.png", None, None)]);
+    let card =
+        crate::transports::http::discovery::server_card(&config, serde_json::Map::new()).unwrap();
+    assert!(card.get("websiteUrl").is_none());
+    assert!(card.get("icons").is_none());
+}
+
 /// The default `server.cors` lists let a page send every header a request
 /// of the served revision carries and read the version the gateway
 /// answers with; they name no session or stream-resume header.

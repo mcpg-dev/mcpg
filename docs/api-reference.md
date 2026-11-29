@@ -14,6 +14,8 @@
 | `POST` | `/mcp` | MCP JSON-RPC requests |
 | `GET` / `HEAD` / `DELETE` | `/mcp` | `405 Method Not Allowed` with `Allow: POST` (after the browser redirect, the origin check and authentication) |
 | `GET` | `/metrics` | Prometheus metrics (if enabled) |
+| `GET` / `OPTIONS` | `/mcp/server-card` | The MCP Server Card (SEP-2127), `application/mcp-server-card+json`: public, `Access-Control-Allow-Origin: *`, `ETag` with `304` on `If-None-Match`. `404` with no public URL of the MCP endpoint |
+| `GET` / `OPTIONS` | `/.well-known/ai-catalog.json` | The AI Catalog, `application/ai-catalog+json`: one entry that points to the Server Card. Same headers and `404` rule as the card |
 
 ---
 
