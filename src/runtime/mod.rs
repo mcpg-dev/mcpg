@@ -441,8 +441,8 @@ impl RequestContext {
 
     /// Install the client capabilities the request carries in
     /// `_meta["io.modelcontextprotocol/clientCapabilities"]`. The pipeline
-    /// steps that send a request to the client (elicitation, sampling,
-    /// roots) are gated on them.
+    /// steps that send a request to the client (elicitation) are gated on
+    /// them.
     pub fn with_request_capabilities(
         mut self,
         capabilities: crate::protocol::ClientCapabilities,
@@ -1297,63 +1297,31 @@ mod resume_cancel_ownership_tests {
 #[cfg(test)]
 mod request_scoped_meta_tests {
     use super::*;
-    use crate::protocol::v_2026_07_28::wire::meta::LogLevel;
     use serde_json::json;
 
-    // --- progress token: the namespaced key, else the bare one ---
+    // --- progress token: the bare spec key ---
 
     #[test]
-    fn progress_token_read_from_namespaced_key() {
-        let meta = json!({ "io.modelcontextprotocol/progressToken": "p-9" });
+    fn progress_token_read_from_bare_key() {
+        let meta = json!({ "progressToken": 7 });
+        let tok = extract_request_progress_token(Some(&meta)).unwrap();
+        assert_eq!(tok, Some(json!(7)));
+        let meta = json!({ "progressToken": "p-9" });
         let tok = extract_request_progress_token(Some(&meta)).unwrap();
         assert_eq!(tok, Some(json!("p-9")));
     }
 
     #[test]
-    fn progress_token_falls_back_to_bare_key() {
-        let meta = json!({ "progressToken": 7 });
+    fn prefixed_progress_token_is_not_read() {
+        let meta = json!({ "io.modelcontextprotocol/progressToken": "p-9" });
         let tok = extract_request_progress_token(Some(&meta)).unwrap();
-        assert_eq!(tok, Some(json!(7)));
+        assert_eq!(tok, None);
     }
 
     #[test]
     fn malformed_progress_token_is_rejected() {
         let meta = json!({ "progressToken": { "bad": true } });
         assert!(extract_request_progress_token(Some(&meta)).is_err());
-    }
-
-    // --- log level (SEP-2575): namespaced ---
-
-    #[test]
-    fn log_level_parsed_from_namespaced_key() {
-        let meta = json!({ "io.modelcontextprotocol/logLevel": "warning" });
-        let lvl = extract_request_log_level(Some(&meta)).unwrap();
-        assert_eq!(lvl, Some(LogLevel::Warning));
-    }
-
-    #[test]
-    fn log_level_absent_is_none() {
-        // None ⇒ the emission site applies the spec MUST (suppress all).
-        let meta = json!({});
-        assert_eq!(extract_request_log_level(Some(&meta)).unwrap(), None);
-        assert_eq!(extract_request_log_level(None).unwrap(), None);
-    }
-
-    #[test]
-    fn malformed_log_level_is_rejected() {
-        let bad_str = json!({ "io.modelcontextprotocol/logLevel": "louder" });
-        assert!(extract_request_log_level(Some(&bad_str)).is_err());
-        let bad_type = json!({ "io.modelcontextprotocol/logLevel": 3 });
-        assert!(extract_request_log_level(Some(&bad_type)).is_err());
-    }
-
-    #[test]
-    fn log_level_permits_at_or_above_threshold() {
-        // At/above the floor → emitted; below → suppressed.
-        assert!(LogLevel::Warning.permits(LogLevel::Info)); // above
-        assert!(LogLevel::Info.permits(LogLevel::Info)); // at
-        assert!(!LogLevel::Debug.permits(LogLevel::Info)); // below
-        assert!(LogLevel::Emergency.permits(LogLevel::Debug)); // far above
     }
 }
 

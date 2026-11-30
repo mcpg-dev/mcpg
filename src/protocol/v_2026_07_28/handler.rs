@@ -664,26 +664,7 @@ mod tests {
         // ── SEP-2243 + 2575 per-request `_meta` namespace keys.
         assert_eq!(wire::meta::META_NAMESPACE, "io.modelcontextprotocol");
         assert_eq!(wire::meta::META_KEY_TRACEPARENT, "traceparent");
-        assert_eq!(
-            wire::meta::META_KEY_PROGRESS_TOKEN,
-            "io.modelcontextprotocol/progressToken"
-        );
-        assert_eq!(
-            wire::meta::META_KEY_LOG_LEVEL,
-            "io.modelcontextprotocol/logLevel"
-        );
-        assert_eq!(
-            wire::meta::META_KEY_CACHE_TOKEN,
-            "io.modelcontextprotocol/cacheToken"
-        );
-        assert_eq!(
-            wire::meta::META_KEY_IDEMPOTENCY,
-            "io.modelcontextprotocol/idempotencyKey"
-        );
-        assert_eq!(
-            wire::meta::META_KEY_PRESERVE_CONTEXT,
-            "io.modelcontextprotocol/preserveContext"
-        );
+        assert_eq!(wire::meta::META_KEY_PROGRESS_TOKEN, "progressToken");
 
         // ── SEP-2575 subscriptions.
         assert_eq!(

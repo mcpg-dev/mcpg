@@ -6,7 +6,7 @@
 ## Overview
 
 A pipeline binding executes an ordered sequence of steps as a single MCP tool
-call. Steps share data through a pipeline context, and four step kinds can
+call. Steps share data through a pipeline context, and two step kinds can
 suspend execution to interact with the client.
 
 **Step shape.** Every step is a flat object: a `kind:` discriminator, an
@@ -51,7 +51,7 @@ A backend step's own templates (`url`, headers, …) see `arguments` (the
 step's input) and `context`, not `steps`; an earlier step's output reaches
 a backend step through `input_transform`. An `elicitation` step's `message`
 is a template over `arguments`, `steps`, `context` and `tool_name`; the text
-of `log`, `progress` and `sampling` steps is sent as written.
+of a `progress` step is sent as written.
 
 Each `steps` entry:
 ```json
@@ -64,11 +64,11 @@ Each `steps` entry:
 }
 ```
 
-## Step Kinds (18)
+## Step Kinds (15)
 
-`PipelineStepConfig` defines **18 step kinds**, each a flat object keyed by
+`PipelineStepConfig` defines **15 step kinds**, each a flat object keyed by
 `kind:`. They group into backend steps (7), composition steps (3),
-notification steps (2), SQL container steps (2), and suspending steps (4).
+notification steps (1), SQL container steps (2), and suspending steps (2).
 
 ### Backend Steps (7)
 
@@ -202,25 +202,17 @@ Reshapes the pipeline context by invoking a named `transform` plugin, rather tha
 
 The plugin receives the full pipeline context — `steps.<id>.output`, `arguments`, `context.*`, `tool_name` (the same surface CEL sees) — and its output becomes the step's `output`. The transform plugin must be loaded in `plugins[]` (its id/alias is what `plugin:` references). A plugin error aborts the pipeline.
 
-### Notification Steps (2)
+### Notification Steps (1)
 
-Non-suspending steps that emit a server-to-client notification for the
-request and then continue immediately. A `tools/call` that emitted any
+A non-suspending step that emits a server-to-client notification for the
+request and then continues immediately. A `tools/call` that emitted any
 answers with a per-request SSE stream when the client accepts one: the
 notifications first, then the result.
 
-#### Log Step
-
-Emits a `notifications/message` when the request's `_meta` carries
-`io.modelcontextprotocol/logLevel` and the step's `level` is at or above it.
-A request without that key gets no log notifications.
-
-```yaml
-- kind: log
-  id: "announce"
-  level: info
-  data: "Charging the order"
-```
+The gateway sends no `notifications/message`: MCP 2026-07-28 deprecates
+logging. Report work to the client with a `progress` step; operator logs
+go to the gateway's own logging (stderr, file) and OpenTelemetry. A
+`kind: log` step is refused at config load.
 
 #### Progress Step
 
@@ -275,7 +267,7 @@ standalone SQL `await` binding, exposed for pipeline composability.
   backend: provisioning_db                    # existing SQL backend with [await]
 ```
 
-### Suspending Steps (4)
+### Suspending Steps (2)
 
 Suspending steps interrupt pipeline execution to ask the client for input (Multi Round-Trip Requests). The pipeline state is persisted to the pipeline store, and the `tools/call` answers with an `InputRequiredResult` whose `inputRequests` carry the request and whose `requestState` names the paused pipeline.
 
@@ -309,38 +301,12 @@ before anything is asked. Text without `${` is sent as written.
    once), claims the pipeline, and resumes from the next step
 5. Client's answer becomes the step's `output`
 
-#### Sampling Step
-
-Requests the client to perform LLM sampling.
-
-```yaml
-- kind: sampling
-  id: "ai_analysis"
-  messages:
-    - role: "user"
-      content: "Analyze this data: ${steps.fetch.output}"
-  max_tokens: 500
-```
-
-**Execution flow**: Same as elicitation. Uses `sampling/createMessage` JSON-RPC method.
-
-#### Roots List Step
-
-Asks the client to enumerate its filesystem/URI roots (`roots/list`). The
-client's response becomes the step's `output`.
-
-```yaml
-- kind: roots_list
-  id: "discover_roots"
-  timeout_ms: 30000
-```
-
 #### Gather Step (multi-entry MRTR)
 
-Emits several server-to-client input requests (any mix of elicitation /
-sampling / roots) in **one** suspension and resumes once the client answers
-them together — distinct from listing the individual suspending steps in
-sequence, which suspends/resumes one at a time (SEP-2322).
+Emits several elicitation requests in **one** suspension and resumes once
+the client answers them together — distinct from listing individual
+`elicitation` steps in sequence, which suspends/resumes one at a time
+(SEP-2322).
 
 ```yaml
 - kind: gather
@@ -353,19 +319,39 @@ sequence, which suspends/resumes one at a time (SEP-2322).
         type: object
         properties:
           confirmed: { type: boolean }
-    - kind: sampling
-      correlation_token: summary
-      messages:
-        - role: user
-          content: "Summarize: ${steps.fetch.output}"
-      max_tokens: 200
+    - kind: elicitation
+      correlation_token: reason
+      message: "Why?"
+      requested_schema:
+        type: object
+        properties:
+          reason: { type: string }
 ```
 
 Each answered input lands in this step's output under its
 `correlation_token`, so downstream `transform` steps read
 `steps.collect_inputs.output.confirm`, etc.
 
-**Capability check**: Before suspending, the gateway checks the client capabilities the request carries in `_meta` (`io.modelcontextprotocol/clientCapabilities`). If the client does not support the requested interaction (elicitation / sampling / roots), the step returns an error instead of suspending.
+**Capability check**: Before suspending, the gateway checks the client capabilities the request carries in `_meta` (`io.modelcontextprotocol/clientCapabilities`). If the client does not support elicitation in the mode the step needs, the step returns an error instead of suspending.
+
+#### Roots and sampling
+
+The gateway sends no `roots/list` and no `sampling/createMessage`: MCP
+2026-07-28 deprecates both. A `kind: roots_list` or `kind: sampling` step,
+or a `gather` input of `kind: roots` or `kind: sampling`, is refused at config
+load. Pass the directories or URIs a tool works on as tool arguments, and
+call an LLM with an LLM backend step (`anthropic_chat`, `openai_chat`,
+`gemini_chat`, `compat_chat` — the `dev.mcpg.backend.llm.*` plugins):
+
+```yaml
+- kind: anthropic_chat
+  id: "ai_analysis"
+  input_transform: '{"data": steps.fetch.output}'
+  api_key: "${env.ANTHROPIC_API_KEY}"
+  model: claude-sonnet-4-5
+  prompt:
+    user: "Analyze this data: {{ input.data }}"
+```
 
 ## Pipeline Execution Lifecycle
 
@@ -422,7 +408,7 @@ Every replica derives the same `requestState` codec key (from
 
 ### Pending Deliveries
 
-`log` and `progress` steps store their notifications as pending deliveries on
+`progress` steps store their notifications as pending deliveries on
 the request's session row; the transport drains them when the `tools/call`
 returns and sends them on the per-request SSE stream.
 

@@ -4,7 +4,7 @@
 # prompts, and resources defined entirely in YAML. Every fixture
 # the upstream conformance suite expects is wired via one of the
 # real MCPG backend kinds (Mock with passthrough, Pipeline with
-# sampling / elicitation / transform steps). No external services
+# elicitation / gather / transform steps). No external services
 # are required beyond MCPG itself.
 #
 # Tool/prompt/resource names + payloads mirror the typescript-sdk
@@ -179,33 +179,6 @@ mcp:
                 text: "JSON Schema 2020-12 tool called"
 
       # ── Server-initiated requests via Pipeline ──────────────────
-
-      - name: test_sampling
-        description: Tests server-initiated sampling (LLM completion request)
-        input_schema:
-          type: object
-          properties:
-            prompt:
-              type: string
-              description: The prompt to send to the LLM
-          required: [prompt]
-        governance:
-          minimum_trust: unauthenticated
-        backend:
-          kind: pipeline
-          pipeline_timeout_ms: 60000
-          steps:
-            - kind: sampling
-              id: llm_call
-              messages:
-                - role: user
-                  content: "${arguments.prompt}"
-              max_tokens: 100
-              timeout_ms: 30000
-            - kind: transform
-              id: build_text
-              expression: |
-                "LLM response: " + string(steps.llm_call.content.text)
 
       - name: test_elicitation
         description: Tests server-initiated elicitation (user input request)
@@ -383,50 +356,6 @@ mcp:
               expression: |
                 "Hello, " + string(steps.ask_user_name.content.name) + "!"
 
-      - name: test_input_required_result_sampling
-        description: MRTR — emit sampling/createMessage with key `summary`
-        input_schema:
-          type: object
-          properties: {}
-        governance:
-          minimum_trust: unauthenticated
-        backend:
-          kind: pipeline
-          pipeline_timeout_ms: 60000
-          steps:
-            - kind: sampling
-              id: ask_model
-              correlation_token: summary
-              messages:
-                - role: user
-                  content: "Generate a one-sentence summary."
-              max_tokens: 100
-              timeout_ms: 30000
-            - kind: transform
-              id: build_text
-              expression: |
-                "LLM said: " + string(steps.ask_model.content.text)
-
-      - name: test_input_required_result_list_roots
-        description: MRTR — emit roots/list with key `roots`
-        input_schema:
-          type: object
-          properties: {}
-        governance:
-          minimum_trust: unauthenticated
-        backend:
-          kind: pipeline
-          pipeline_timeout_ms: 60000
-          steps:
-            - kind: roots_list
-              id: ask_roots
-              correlation_token: roots
-              timeout_ms: 30000
-            - kind: transform
-              id: build_text
-              expression: |
-                "Got roots: " + string(steps.ask_roots.roots)
-
       - name: test_input_required_result_request_state
         description: MRTR — exercise requestState round-trip
         input_schema:
@@ -481,11 +410,10 @@ mcp:
 
       - name: test_input_required_result_capabilities
         description: >-
-          MRTR — capability-aware pruning (SEP-2322). Offers an
-          elicitation step AND a sampling step. The elicitation step
-          is marked skip_if_unsupported, so a client that advertises
-          sampling but not elicitation skips straight to the sampling
-          suspension instead of failing the pipeline.
+          MRTR — capability-aware pruning (SEP-2322). The elicitation
+          step is marked skip_if_unsupported, so a client that does not
+          advertise elicitation completes the call without an input
+          request instead of failing the pipeline.
         input_schema:
           type: object
           properties: {}
@@ -505,15 +433,6 @@ mcp:
                 properties:
                   name: { type: string }
                 required: [name]
-              timeout_ms: 30000
-            - kind: sampling
-              id: summarize
-              correlation_token: summary
-              skip_if_unsupported: true
-              messages:
-                - role: user
-                  content: "Generate a short greeting"
-              max_tokens: 50
               timeout_ms: 30000
             - kind: transform
               id: build_text
@@ -558,10 +477,10 @@ mcp:
 
       - name: test_input_required_result_multiple_inputs
         description: >-
-          MRTR multi-entry (SEP-2322). A single `gather` step emits
-          elicitation + sampling + roots/list together in one
-          InputRequiredResult; the pipeline resumes once the client
-          returns all three answers in one inputResponses map.
+          MRTR multi-entry (SEP-2322). A single `gather` step emits two
+          elicitations together in one InputRequiredResult; the pipeline
+          resumes once the client returns both answers in one
+          inputResponses map.
         input_schema:
           type: object
           properties: {}
@@ -582,51 +501,20 @@ mcp:
                     properties:
                       name: { type: string }
                     required: [name]
-                - kind: sampling
+                - kind: elicitation
                   correlation_token: greeting
-                  messages:
-                    - role: user
-                      content: "Generate a greeting"
-                  max_tokens: 50
-                - kind: roots
-                  correlation_token: client_roots
+                  message: "How should we greet you?"
+                  requested_schema:
+                    type: object
+                    properties:
+                      greeting: { type: string }
+                    required: [greeting]
             - kind: transform
               id: render
               expression: |
                 "Gathered all inputs: " + string(steps.gather_all.output.user_name.content.name)
 
       # ── Notification-emitting tools (M4.D) ──────────────────────
-
-      - name: test_tool_with_logging
-        description: Tests tool that emits log messages during execution
-        input_schema:
-          type: object
-          properties: {}
-        governance:
-          minimum_trust: unauthenticated
-        backend:
-          kind: pipeline
-          pipeline_timeout_ms: 30000
-          steps:
-            - kind: log
-              id: phase_start
-              level: info
-              logger: tool.test_tool_with_logging
-              data: "Tool execution started"
-            - kind: log
-              id: phase_middle
-              level: info
-              logger: tool.test_tool_with_logging
-              data: "Tool processing data"
-            - kind: log
-              id: phase_done
-              level: info
-              logger: tool.test_tool_with_logging
-              data: "Tool execution completed"
-            - kind: transform
-              id: render
-              expression: |
-                "Tool with logging executed successfully"
 
       - name: test_tool_with_progress
         description: Tests tool that reports progress notifications

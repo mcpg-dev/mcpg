@@ -421,7 +421,7 @@ impl GatewayRuntime {
     /// The client capabilities of the given request: the ones its
     /// `_meta["io.modelcontextprotocol/clientCapabilities"]` declares, else
     /// the default (none). Pipeline steps that send the client a request
-    /// (elicitation, sampling, roots) are gated on them.
+    /// (elicitation) are gated on them.
     pub(crate) fn client_capabilities_for_context(
         &self,
         context: &RequestContext,

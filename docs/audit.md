@@ -71,7 +71,7 @@ frameworks:
 | **PCI-DSS** | 10.2.1 / 10.2.2 / 10.2.5 | every charge / capture / refund / void / authorize / dispute (`mcpg.payment.{charged,failed}`) with `receipt_id`, `amount`, `currency`, `merchant_id` |
 | **GDPR** | 30.1.b | records of processing activities — every `resources/read` carries actor identity + outcome + URI |
 | **ISO 27001** | A.12.4 | event logging, log protection, administrator + operator logs (`mcpg.admin.*` + `mcpg.lifecycle.*`) |
-| **AI governance** | (industry-specific) | `mcpg.sampling.requested` carries prompt hash + cost-attribution fields for every LLM call the gateway proxies |
+| **AI governance** | (industry-specific) | every LLM call the gateway makes is an LLM backend step, recorded as `mcpg.backend.executed` / `mcpg.backend.failed` with the caller's identity |
 
 The audit lane covers **47 distinct event-builder families** across
 ten domains:
@@ -79,7 +79,6 @@ ten domains:
 - Tool-call lifecycle (allow / deny / challenge / unknown / access denied / completed)
 - Resource access (read / list / subscribe / unsubscribe)
 - Prompt access (get / list / not found / denied)
-- LLM sampling (requested with prompt hash + FinOps fields)
 - Payment processing (charged / failed with PCI-DSS-shaped receipt fields)
 - Pipeline transactions (started / completed / failed)
 - Session lifecycle (session row terminated)
@@ -256,19 +255,6 @@ volume signal. `catalog.filtered` carries `details.hidden[]` — an
 array of `{name, plugin_id}` pairs for every tool the chain
 removed, with the *first* provider to drop a tool getting attribution.
 
-### LLM sampling
-
-| Action | Trigger | Resource | Outcomes |
-|--------|---------|----------|----------|
-| `mcpg.sampling.requested` | gateway-proxied `sampling/createMessage` | `sampling://<model_hint>` | Success |
-
-Carries `details.prompt_hash` (BLAKE3 of canonical messages — full
-prompt never lands on the audit lane), `details.message_count`,
-`details.max_tokens`, `details.model_hint`,
-`details.include_context`. AI-governance + cost-attribution
-auditors run `SUM(max_tokens) GROUP BY actor.subject_id` on this
-event.
-
 ### Sessions & auth
 
 | Action | Trigger | Resource | Outcomes |
@@ -297,7 +283,6 @@ or did step 3 fail and step 1+2 not roll back?".
 | Action | Trigger | Resource | Outcomes |
 |--------|---------|----------|----------|
 | `mcpg.elicitation.requested` | pipeline suspended on `elicitation/create` | `elicitation://<server_request_id>` | Success |
-| `mcpg.roots.requested` | pipeline suspended on `roots/list` | `roots://<server_request_id>` | Success |
 | `mcpg.completion.requested` | client called `completion/complete` | `completion://<ref_name>` | Success |
 | `mcpg.operation.cancelled` | `notifications/cancelled` received | `request://<cancelled_request_id>` | Success |
 
@@ -974,8 +959,6 @@ Some audit events would, by their nature, embed sensitive data in
 
 - `mcpg.resource.read.*` — `resource://patient/<email>/profile`
   embeds PII in the URI.
-- `mcpg.sampling.requested` — full prompts CAN'T be on the audit
-  lane; the builder uses `prompt_hash: blake3:<hex>` instead.
 - `mcpg.auth.failed` — `details.reason` may include user-typed
   data.
 

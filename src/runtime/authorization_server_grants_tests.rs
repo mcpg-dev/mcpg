@@ -834,18 +834,6 @@ async fn a_store_failure_issues_nothing() {
 }
 
 #[tokio::test]
-async fn a_dynamically_registered_id_is_known_only_while_registration_is_on() {
-    let idp = Idp::start().await;
-    let server = server(&idp);
-    assert!(!server.knows_client("mcpgdcr_abc"));
-    let mut config = config(&idp);
-    interactive(&mut config).dynamic_client_registration.enabled = true;
-    let server = server_with(&config);
-    assert!(server.knows_client("mcpgdcr_abc"));
-    assert!(!server.knows_client("other_abc"));
-}
-
-#[tokio::test]
 async fn code_grants_are_counted_by_grant_and_revocations_by_reason() {
     let captured = CapturedMetrics::default();
     let _recording = metrics::set_default_local_recorder(&captured);
@@ -884,9 +872,6 @@ mod token_revocation;
 
 #[path = "authorization_server_vault_tests.rs"]
 mod idp_session_vault;
-
-#[path = "authorization_server_dcr_tests.rs"]
-mod client_registration;
 
 #[path = "authorization_server_dpop_grant_tests.rs"]
 mod dpop_grants;

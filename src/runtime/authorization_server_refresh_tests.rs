@@ -16,7 +16,7 @@ use wiremock::{Mock, ResponseTemplate};
 use super::*;
 use crate::runtime::authorization_server::grants::GRANT_TYPE_REFRESH_TOKEN;
 use crate::runtime::authorization_server::state::{
-    GrantRecord, IdpSessionRecord, RefreshUsedRecord, StateKeyring,
+    ClientKind, GrantRecord, IdpSessionRecord, RefreshUsedRecord, StateKeyring,
 };
 use crate::runtime::authorization_server::vault::IdpSessionEnd;
 
@@ -653,6 +653,58 @@ async fn a_grant_its_client_or_idp_no_longer_admits_is_revoked() {
         redemption.context.grant_events.is_empty(),
         "a client that may no longer refresh is refused, its grant kept"
     );
+}
+
+/// A stored grant of a dynamically registered client (`client_kind: dcr`)
+/// decodes, and its refresh is refused and revokes it, even when a
+/// registered client now has the same `client_id`.
+#[tokio::test]
+async fn a_stored_grant_of_a_dynamically_registered_client_is_revoked() {
+    let idp = Idp::start().await;
+    let server = server(&idp);
+    let signed = signed_in(&server, &idp).await;
+    let mut stored = serde_json::to_value(grant_record(&server, &signed.gid).await.expect("kept"))
+        .expect("a grant serializes");
+    stored["client_kind"] = json!("dcr");
+    let grant: GrantRecord = serde_json::from_value(stored).expect("a dcr grant decodes");
+    assert_eq!(grant.client_kind, ClientKind::Unsupported);
+    state_of(&server)
+        .put(&keys::grant(&signed.gid), &grant, Duration::from_secs(3600))
+        .await
+        .expect("store");
+    assert_eq!(
+        grant_record(&server, &signed.gid)
+            .await
+            .map(|g| g.client_kind),
+        Some(ClientKind::Unsupported),
+        "the stored grant opens"
+    );
+
+    let redemption = refresh(&server, &signed.refresh).await;
+    assert_eq!(refusal(&redemption).error, "invalid_grant");
+    assert_eq!(
+        redemption.context.grant_events,
+        [GrantEvent::Revoked {
+            gid: signed.gid.clone(),
+            reason: RevocationReason::ClientRemoved,
+            client_id: Some("web-app".to_owned()),
+        }]
+    );
+    assert_eq!(refused_bearer(&server, &signed.access), "token revoked");
+}
+
+/// A `mcpgdcr_` client id is no client here: its refresh is refused as an
+/// unknown client's.
+#[tokio::test]
+async fn a_dynamically_registered_client_id_is_unknown() {
+    let idp = Idp::start().await;
+    let server = server(&idp);
+    assert!(!server.knows_client("mcpgdcr_ABC"));
+    let redemption = server
+        .redeem(refresh_form("mcpgdcr_ABC", "rt_unknown"), None)
+        .await;
+    assert_eq!(refusal(&redemption).error, "invalid_client");
+    assert!(redemption.context.grant_events.is_empty());
 }
 
 #[tokio::test]

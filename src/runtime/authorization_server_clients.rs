@@ -1,11 +1,9 @@
 //! Client authentication at the token endpoint (RFC 6749 §2.3): shared
 //! secrets, `private_key_jwt` assertions (RFC 7523 §2.2) and public
 //! clients, for registered clients, for clients described by a Client ID
-//! Metadata Document (`draft-ietf-oauth-client-id-metadata-document`) and
-//! for dynamically registered ones ([`super::dcr`]), which are public.
+//! Metadata Document (`draft-ietf-oauth-client-id-metadata-document`).
 //! Also the client of an authorization request: a registered client whose
-//! `grant_types` allow `authorization_code`, a dynamic registration, or a
-//! document that names the client and its redirect URIs, read only while
+//! `grant_types` allow `authorization_code`, or a document that names the client and its redirect URIs, read only while
 //! fresh.
 
 use std::collections::HashMap;
@@ -23,7 +21,7 @@ use super::redirect::{
     AuthorizeClient, AuthorizeClientError, RedirectError, RedirectRegistration,
     client_display_name, consent_rule,
 };
-use super::state::{ClientKind, DcrClientRecord};
+use super::state::ClientKind;
 use super::upstream::{check_answering_address, pinned_client, read_capped};
 use super::{
     AuthorizationServer, ECHO_LIMIT, FetchFailure, KeyCache, KeyError, KeyOwner,
@@ -32,8 +30,6 @@ use super::{
     unverified_claim_str,
 };
 use crate::config::access::parse_public_jwks;
-pub use crate::config::interactive_login::DCR_CLIENT_ID_PREFIX;
-use crate::config::interactive_login::DynamicClientRegistrationConfig;
 use crate::config::{
     AuthorizationServerClientConfig, ClientAuthMethod, ClientConsent, ClientGrantType,
     ClientIdMetadataDocumentsConfig,
@@ -125,8 +121,7 @@ pub(super) struct Client {
     auth: ClientAuth,
     interactive: InteractiveProfile,
     /// Whether it may redeem ID-JAGs: a registered client whose
-    /// `grant_types` hold jwt-bearer, and any metadata document's client;
-    /// never a dynamically registered one.
+    /// `grant_types` hold jwt-bearer, and any metadata document's client.
     redeems_id_jags: bool,
     /// RFC 9449 §5.2: every token request must carry a DPoP proof. Read
     /// only while DPoP is on.
@@ -233,36 +228,6 @@ impl InteractiveProfile {
         }
     }
 
-    /// A dynamic registration's: its `redirect_uris` as the policy admits
-    /// them now, and its `grant_types`. Consent is always asked.
-    fn from_registration(
-        record: &DcrClientRecord,
-        config: &DynamicClientRegistrationConfig,
-    ) -> Self {
-        let registered = |grant: ClientGrantType| {
-            record
-                .grant_types
-                .iter()
-                .any(|listed| listed == grant.as_str())
-        };
-        let refusal = (!registered(ClientGrantType::AuthorizationCode)).then(|| {
-            AuthorizeClientError::Unauthorized(
-                "its registration's grant_types lack authorization_code".to_owned(),
-            )
-        });
-        Self {
-            kind: ClientKind::Dcr,
-            name: record.client_name.as_deref().and_then(client_display_name),
-            application_type: record.application_type.clone(),
-            redirects: RedirectRegistration::from_registration(&record.redirect_uris, |host| {
-                config.admits_redirect_host(host)
-            }),
-            refresh_allowed: registered(ClientGrantType::RefreshToken),
-            consent: ClientConsent::Always,
-            refusal,
-        }
-    }
-
     /// The client `client_id` with this profile, for an authorization
     /// request that names `requested` as its redirect URI.
     fn authorize(
@@ -360,29 +325,13 @@ impl Client {
         })
     }
 
-    /// A dynamically registered client: public, and never an ID-JAG
-    /// redeemer.
-    pub(super) fn from_registration(
-        record: &DcrClientRecord,
-        config: &DynamicClientRegistrationConfig,
-    ) -> Self {
-        Self {
-            client_id: record.client_id.clone(),
-            auth: ClientAuth::Public,
-            interactive: InteractiveProfile::from_registration(record, config),
-            redeems_id_jags: false,
-            dpop_bound_access_tokens: record.dpop_bound_access_tokens,
-        }
-    }
-
     /// Whether this client may redeem ID-JAGs.
     pub(super) fn redeems_id_jags(&self) -> bool {
         self.redeems_id_jags
     }
 
     /// Whether this client authenticates with nothing but its `client_id`
-    /// (`none`): a public registered or metadata document client, and every
-    /// dynamically registered one.
+    /// (`none`): a public registered or metadata document client.
     pub(super) fn is_public(&self) -> bool {
         matches!(self.auth, ClientAuth::Public)
     }
@@ -511,8 +460,7 @@ impl AuthorizationServer {
         Ok(client)
     }
 
-    /// The client `client_id` names: a registered one, a dynamically
-    /// registered one while registration is offered, else the one its
+    /// The client `client_id` names: a registered one, else the one its
     /// metadata document describes.
     async fn client(
         &self,
@@ -522,30 +470,6 @@ impl AuthorizationServer {
         let basic_attempted = matches!(credential, Credential::Basic(_));
         if let Some(client) = self.clients.iter().find(|c| c.client_id == client_id) {
             return Ok(Arc::clone(client));
-        }
-        if client_id.starts_with(DCR_CLIENT_ID_PREFIX) && self.registers_clients() {
-            // Refused before the store is read: such a client holds no
-            // credential.
-            if !matches!(credential, Credential::Nothing) {
-                return Err(OAuthError::invalid_client(
-                    "a dynamically registered client is public: it authenticates with its \
-                     client_id alone, without a secret or an assertion",
-                    basic_attempted,
-                ));
-            }
-            return match self.registered_client(client_id).await {
-                Ok(Some(client)) => Ok(Arc::new(client)),
-                Ok(None) => Err(OAuthError::invalid_client(
-                    "unknown client: its registration expired or was removed; register again",
-                    basic_attempted,
-                )),
-                Err(error) => {
-                    tracing::error!(error = %error, "a client registration could not be read");
-                    Err(OAuthError::temporarily_unavailable(
-                        "the client's registration cannot be read right now; retry shortly",
-                    ))
-                }
-            };
         }
         let Some(documents) = self
             .client_metadata
@@ -832,8 +756,7 @@ impl AuthorizationServer {
 
     /// The client of an authorization request that names `client_id` and
     /// `redirect_uri` (empty values count as absent): a registered client,
-    /// a dynamically registered one while registration is offered, else
-    /// the one a fresh metadata document describes. When the requested
+    /// else the one a fresh metadata document describes. When the requested
     /// redirect URI is missing from a cached document, the document is
     /// fetched again once, within the retry spacing.
     pub async fn authorize_client(
@@ -846,16 +769,6 @@ impl AuthorizationServer {
             .ok_or(AuthorizeClientError::MissingClientId)?;
         if let Some(client) = self.clients.iter().find(|c| c.client_id == client_id) {
             return client.authorize(redirect_uri);
-        }
-        if client_id.starts_with(DCR_CLIENT_ID_PREFIX) && self.registers_clients() {
-            return match self.registered_client(client_id).await {
-                Ok(Some(client)) => client.authorize(redirect_uri),
-                Ok(None) => Err(AuthorizeClientError::UnknownClient),
-                Err(error) => {
-                    tracing::error!(error = %error, "a client registration could not be read");
-                    Err(AuthorizeClientError::RegistrationUnavailable)
-                }
-            };
         }
         let Some(documents) = self
             .client_metadata

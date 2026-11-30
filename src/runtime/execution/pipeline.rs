@@ -6,9 +6,9 @@ impl ExecutionDispatcher {
     /// resume re-enters at the next pending one.
     ///
     /// Backend steps (HTTP / SQL / NATS / Kafka / gRPC / GraphQL /
-    /// pipeline / mock / log) run inline and feed their output into the
+    /// pipeline / mock) run inline and feed their output into the
     /// next step's expression context. Steps that need client input
-    /// (elicitation, sampling, roots/list, and the SEP-2322 `gather`
+    /// (elicitation and the SEP-2322 `gather`
     /// fan-out) cannot complete synchronously: the loop returns
     /// `Suspended` / `SuspendedMulti` with the server-to-client request
     /// to send, having already persisted `state` so `resume_pipeline`
@@ -105,39 +105,6 @@ impl ExecutionDispatcher {
                         serde_json::json!({ "elicitation": { "url": {} } }),
                     ))
                 }
-                crate::config::PipelineStepConfig::Sampling(_) if !caps.supports_sampling() => {
-                    Some((
-                        "client did not advertise sampling capability; cannot emit sampling/createMessage"
-                            .to_owned(),
-                        serde_json::json!({ "sampling": {} }),
-                    ))
-                }
-                crate::config::PipelineStepConfig::Sampling(sampling)
-                    if (sampling.tools.is_some() || sampling.tool_choice.is_some())
-                        && !caps.supports_sampling_tools() =>
-                {
-                    Some((
-                        "step configured with sampling tools / toolChoice but client did not advertise sampling.tools"
-                            .to_owned(),
-                        serde_json::json!({ "sampling": { "tools": {} } }),
-                    ))
-                }
-                crate::config::PipelineStepConfig::Sampling(sampling)
-                    if sampling.include_context.is_some() && !caps.supports_sampling_context() =>
-                {
-                    Some((
-                        "step configured with includeContext but client did not advertise sampling.context"
-                            .to_owned(),
-                        serde_json::json!({ "sampling": { "context": {} } }),
-                    ))
-                }
-                crate::config::PipelineStepConfig::RootsList(_) if !caps.supports_roots() => {
-                    Some((
-                        "client did not advertise roots capability; cannot emit roots/list"
-                            .to_owned(),
-                        serde_json::json!({ "roots": {} }),
-                    ))
-                }
                 _ => None,
             };
             if let Some((message, required_capabilities)) = gating_error {
@@ -145,14 +112,12 @@ impl ExecutionDispatcher {
                 // marked this suspending step `skip_if_unsupported`, a
                 // missing client capability skips the step (records an
                 // empty skipped result and advances) rather than failing
-                // the pipeline — so a pipeline offering elicitation +
-                // sampling can still suspend on sampling for a
-                // sampling-only client. Default (flag unset) keeps the
-                // fail-closed contract.
+                // the pipeline — so a pipeline offering a form and a URL
+                // elicitation can still suspend on the one the client
+                // declares. Default (flag unset) keeps the fail-closed
+                // contract.
                 let skip_if_unsupported = match &step {
                     crate::config::PipelineStepConfig::Elicitation(s) => s.skip_if_unsupported,
-                    crate::config::PipelineStepConfig::Sampling(s) => s.skip_if_unsupported,
-                    crate::config::PipelineStepConfig::RootsList(s) => s.skip_if_unsupported,
                     _ => false,
                 };
                 if skip_if_unsupported {
@@ -185,7 +150,7 @@ impl ExecutionDispatcher {
             pipeline_expr_ctx.steps = Some(completed_steps_to_value(&state.completed_steps));
             pipeline_expr_ctx.arguments = args.clone();
 
-            // Handle elicitation/sampling steps → suspend
+            // Handle elicitation/gather steps → suspend
             match &step {
                 crate::config::PipelineStepConfig::Elicitation(elicitation) => {
                     let message = match render_elicitation_message(
@@ -312,233 +277,6 @@ impl ExecutionDispatcher {
                     }
                     return PipelineOutcome::Suspended(server_request);
                 }
-                crate::config::PipelineStepConfig::Sampling(sampling) => {
-                    // The capability gate above already refused `tools`,
-                    // `tool_choice` and `includeContext` the client cannot
-                    // take, so every field is projected as configured.
-                    // SEP-2577: Sampling is deprecated.
-                    crate::protocol::shared::deprecation::meter_deprecated_feature(
-                        crate::protocol::shared::deprecation::FEATURE_SAMPLING,
-                    );
-                    // SEP-2596: the `includeContext` values
-                    // `"thisServer"`/`"allServers"` are deprecated.
-                    // Don't silently forward them — warn so the emission
-                    // is steered toward removal.
-                    use crate::protocol::SamplingIncludeContext;
-                    if matches!(
-                        sampling.include_context,
-                        Some(SamplingIncludeContext::ThisServer)
-                            | Some(SamplingIncludeContext::AllServers)
-                    ) {
-                        tracing::warn!(
-                            step = %sampling.id,
-                            "sampling step uses the deprecated includeContext value \
-                             (SEP-2596 thisServer/allServers); migrate before removal"
-                        );
-                        crate::protocol::shared::deprecation::meter_deprecated_feature(
-                            "include_context",
-                        );
-                    }
-                    let server_request_id = sampling
-                        .correlation_token
-                        .clone()
-                        .unwrap_or_else(|| mint_server_request_id(&request.context));
-                    let messages: Vec<SamplingMessage> = sampling
-                        .messages
-                        .iter()
-                        .map(|m| SamplingMessage {
-                            role: m.role,
-                            content: SamplingMessageContent::Text {
-                                text: m.content.clone(),
-                                annotations: None,
-                            }
-                            .into(),
-                            meta: None,
-                        })
-                        .collect();
-                    // Inject the W3C trace context into
-                    // `_meta` so the client can correlate sampling requests
-                    // with the originating gateway span without requiring a
-                    // transport-layer header round-trip.
-                    let meta_with_trace = inject_trace_into_meta(
-                        sampling.meta.clone(),
-                        request.context.trace_context.as_ref(),
-                    );
-
-                    let server_request = ServerJsonRpcRequest {
-                        jsonrpc: JSONRPC_VERSION,
-                        id: Value::String(server_request_id.clone()),
-                        method: "sampling/createMessage".to_owned(),
-                        params: serde_json::to_value(SamplingCreateMessageParams {
-                            messages,
-                            // max_tokens is REQUIRED on the wire.
-                            // Pipeline config sentinel `0` coerces to
-                            // DEFAULT_SAMPLING_MAX_TOKENS so the
-                            // outbound envelope is always spec-shaped.
-                            max_tokens: coerce_sampling_max_tokens(sampling.max_tokens),
-                            model_preferences: sampling.model_preferences.clone(),
-                            system_prompt: sampling.system_prompt.clone(),
-                            include_context: sampling.include_context.clone(),
-                            temperature: sampling.temperature,
-                            stop_sequences: sampling.stop_sequences.clone(),
-                            metadata: sampling.metadata.clone(),
-                            tools: sampling.tools.clone(),
-                            tool_choice: sampling.tool_choice.clone(),
-                            meta: meta_with_trace,
-                        })
-                        .expect("sampling params serialized"),
-                    };
-
-                    state.suspended_at = Some(chrono::Utc::now());
-                    state.pending_server_request_id = Some(server_request_id.clone());
-                    state.elicitation_timeout_ms = Some(sampling.timeout_ms);
-                    state.state_version += 1;
-                    let _ = pipeline_store.save_pipeline(state);
-                    let _ = pipeline_store.save_pending_server_request(&PendingServerRequest {
-                        server_request_id,
-                        pipeline_id: state.pipeline_id.clone(),
-                        session_id: state.session_id.clone(),
-                        step_id: sampling.id.clone(),
-                        timeout_ms: sampling.timeout_ms,
-                        created_at: chrono::Utc::now(),
-                    });
-
-                    metrics::counter!(
-                        "mcpg_pipeline_suspensions_total",
-                        "step_type" => "sampling",
-                        "pipeline" => profile.to_owned(),
-                    )
-                    .increment(1);
-                    // Record the gateway-proxied LLM call on the audit
-                    // lane per AI-governance + cost-attribution
-                    // requirements. Prompt hash (BLAKE3 of canonical
-                    // messages) is the correlation key; full prompt
-                    // never lands on the audit lane.
-                    if let Some(registry) = self.plugin_registry.clone() {
-                        let prompt_hash = hash_sampling_messages(&sampling.messages);
-                        let actor = crate::runtime::plugin_identity_from_request(&request.context);
-                        let request_id = request.context.request_id.as_str().to_owned();
-                        let session_id = state.session_id.clone();
-                        let pipeline_id = state.pipeline_id.clone();
-                        let step_id = sampling.id.clone();
-                        let server_request_id_owned =
-                            state.pending_server_request_id.clone().unwrap_or_default();
-                        let message_count = sampling.messages.len() as u64;
-                        let max_tokens = coerce_sampling_max_tokens(sampling.max_tokens) as i64;
-                        // Best-effort model hint — if the operator
-                        // pinned a preference (an opaque JSON
-                        // Value on the wire), pull the first
-                        // `hints[0].name` string. The builder
-                        // falls back to `sampling://any` when this
-                        // is None.
-                        let model_hint: Option<String> = sampling
-                            .model_preferences
-                            .as_ref()
-                            .and_then(|v| v.get("hints"))
-                            .and_then(|h| h.as_array())
-                            .and_then(|arr| arr.first())
-                            .and_then(|h0| h0.get("name"))
-                            .and_then(|n| n.as_str())
-                            .map(str::to_owned);
-                        // include_context is a typed enum — render
-                        // through serde_json (camelCase) to get the
-                        // canonical "thisServer"/"allServers"/"none"
-                        // wire form for the audit detail.
-                        let include_context: Option<String> = sampling
-                            .include_context
-                            .as_ref()
-                            .and_then(|ic| serde_json::to_value(ic).ok())
-                            .and_then(|v| v.as_str().map(str::to_owned));
-                        tokio::spawn(async move {
-                            let event = mcpg_plugin_host::audit_events::sampling_requested_event(
-                                actor,
-                                &request_id,
-                                Some(&session_id),
-                                &pipeline_id,
-                                &step_id,
-                                &server_request_id_owned,
-                                &prompt_hash,
-                                message_count,
-                                max_tokens,
-                                model_hint.as_deref(),
-                                include_context.as_deref(),
-                            );
-                            let _ = registry.emit_audit_event(&event).await;
-                        });
-                    }
-                    return PipelineOutcome::Suspended(server_request);
-                }
-                crate::config::PipelineStepConfig::RootsList(roots_list) => {
-                    let server_request_id = roots_list
-                        .correlation_token
-                        .clone()
-                        .unwrap_or_else(|| mint_server_request_id(&request.context));
-                    // Propagate the trace context via `_meta`
-                    // on server-initiated roots/list so clients can
-                    // correlate with the originating gateway span.
-                    let params = match inject_trace_into_meta(
-                        None,
-                        request.context.trace_context.as_ref(),
-                    ) {
-                        Some(meta) => serde_json::json!({ "_meta": meta }),
-                        None => serde_json::json!({}),
-                    };
-                    let server_request = ServerJsonRpcRequest {
-                        jsonrpc: JSONRPC_VERSION,
-                        id: Value::String(server_request_id.clone()),
-                        method: "roots/list".to_owned(),
-                        params,
-                    };
-
-                    state.suspended_at = Some(chrono::Utc::now());
-                    state.pending_server_request_id = Some(server_request_id.clone());
-                    state.elicitation_timeout_ms = Some(roots_list.timeout_ms);
-                    state.state_version += 1;
-                    let _ = pipeline_store.save_pipeline(state);
-                    let _ = pipeline_store.save_pending_server_request(&PendingServerRequest {
-                        server_request_id,
-                        pipeline_id: state.pipeline_id.clone(),
-                        session_id: state.session_id.clone(),
-                        step_id: roots_list.id.clone(),
-                        timeout_ms: roots_list.timeout_ms,
-                        created_at: chrono::Utc::now(),
-                    });
-
-                    metrics::counter!(
-                        "mcpg_pipeline_suspensions_total",
-                        "step_type" => "roots_list",
-                        "pipeline" => profile.to_owned(),
-                    )
-                    .increment(1);
-                    // SEP-2577: Roots is deprecated. Meter use so
-                    // operators can track migration pressure during the
-                    // SEP-2596 deprecation window.
-                    crate::protocol::shared::deprecation::meter_deprecated_feature(
-                        crate::protocol::shared::deprecation::FEATURE_ROOTS,
-                    );
-                    // Audit the roots/list request.
-                    if let Some(registry) = self.plugin_registry.clone() {
-                        let actor = crate::runtime::plugin_identity_from_request(&request.context);
-                        let request_id = request.context.request_id.as_str().to_owned();
-                        let session_id = state.session_id.clone();
-                        let pipeline_id = state.pipeline_id.clone();
-                        let step_id = roots_list.id.clone();
-                        let server_request_id_owned =
-                            state.pending_server_request_id.clone().unwrap_or_default();
-                        tokio::spawn(async move {
-                            let event = mcpg_plugin_host::audit_events::roots_requested_event(
-                                actor,
-                                &request_id,
-                                Some(&session_id),
-                                &pipeline_id,
-                                &step_id,
-                                &server_request_id_owned,
-                            );
-                            let _ = registry.emit_audit_event(&event).await;
-                        });
-                    }
-                    return PipelineOutcome::Suspended(server_request);
-                }
                 crate::config::PipelineStepConfig::Gather(gather) => {
                     // SEP-2322 multi-entry MRTR. Build one server
                     // request per input, pruning any whose required
@@ -596,79 +334,6 @@ impl ExecutionDispatcher {
                                             params,
                                         }),
                                         60_000,
-                                    )
-                                }
-                            }
-                            crate::config::GatherInputConfig::Sampling {
-                                messages,
-                                max_tokens,
-                                system_prompt,
-                                ..
-                            } => {
-                                if !caps.supports_sampling() {
-                                    (None, 0)
-                                } else {
-                                    let msgs: Vec<SamplingMessage> = messages
-                                        .iter()
-                                        .map(|m| SamplingMessage {
-                                            role: m.role,
-                                            content: SamplingMessageContent::Text {
-                                                text: m.content.clone(),
-                                                annotations: None,
-                                            }
-                                            .into(),
-                                            meta: None,
-                                        })
-                                        .collect();
-                                    let meta = inject_trace_into_meta(
-                                        None,
-                                        request.context.trace_context.as_ref(),
-                                    );
-                                    let params =
-                                        serde_json::to_value(SamplingCreateMessageParams {
-                                            messages: msgs,
-                                            max_tokens: coerce_sampling_max_tokens(*max_tokens),
-                                            model_preferences: None,
-                                            system_prompt: system_prompt.clone(),
-                                            include_context: None,
-                                            temperature: None,
-                                            stop_sequences: None,
-                                            metadata: None,
-                                            tools: None,
-                                            tool_choice: None,
-                                            meta,
-                                        })
-                                        .expect("gather sampling params serialized");
-                                    (
-                                        Some(ServerJsonRpcRequest {
-                                            jsonrpc: JSONRPC_VERSION,
-                                            id: Value::String(token.clone()),
-                                            method: "sampling/createMessage".to_owned(),
-                                            params,
-                                        }),
-                                        60_000,
-                                    )
-                                }
-                            }
-                            crate::config::GatherInputConfig::Roots { .. } => {
-                                if !caps.supports_roots() {
-                                    (None, 0)
-                                } else {
-                                    let params = match inject_trace_into_meta(
-                                        None,
-                                        request.context.trace_context.as_ref(),
-                                    ) {
-                                        Some(meta) => serde_json::json!({ "_meta": meta }),
-                                        None => serde_json::json!({}),
-                                    };
-                                    (
-                                        Some(ServerJsonRpcRequest {
-                                            jsonrpc: JSONRPC_VERSION,
-                                            id: Value::String(token.clone()),
-                                            method: "roots/list".to_owned(),
-                                            params,
-                                        }),
-                                        30_000,
                                     )
                                 }
                             }
@@ -763,22 +428,6 @@ impl ExecutionDispatcher {
                         request,
                     )
                 }
-                crate::config::PipelineStepConfig::Log(log_step) => {
-                    publish_log_notification(
-                        self.delivery_bus.as_ref(),
-                        self.pipeline_store.as_ref(),
-                        &state.session_id,
-                        request.context.request_id.as_str(),
-                        &log_step.level,
-                        log_step.logger.as_deref().or(Some(profile)),
-                        &log_step.data,
-                        request.request_log_level,
-                    );
-                    // Log steps don't produce useful step outputs; return
-                    // the configured payload so downstream steps that
-                    // reference `steps.<id>` see the logged value.
-                    StepOutcome::Success(log_step.data.clone())
-                }
                 crate::config::PipelineStepConfig::Progress(progress_step) => {
                     publish_progress_notification(
                         self.delivery_bus.as_ref(),
@@ -871,8 +520,6 @@ impl ExecutionDispatcher {
                 // Suspending steps are resolved by the suspend/resume
                 // driver before reaching this synchronous dispatch match.
                 crate::config::PipelineStepConfig::Elicitation(_)
-                | crate::config::PipelineStepConfig::Sampling(_)
-                | crate::config::PipelineStepConfig::RootsList(_)
                 | crate::config::PipelineStepConfig::Gather(_) => {
                     unreachable!("suspending steps are handled before synchronous dispatch")
                 }
@@ -1123,31 +770,15 @@ impl ExecutionDispatcher {
                         }
                     }
                 }
-                PipelineStepConfig::Elicitation(_)
-                | PipelineStepConfig::Sampling(_)
-                | PipelineStepConfig::RootsList(_)
-                | PipelineStepConfig::Gather(_) => {
-                    // Suspending steps (elicitation / sampling / roots /
-                    // gather) require the suspend/resume pipeline, which
+                PipelineStepConfig::Elicitation(_) | PipelineStepConfig::Gather(_) => {
+                    // Suspending steps (elicitation / gather)
+                    // require the suspend/resume pipeline, which
                     // uses execute_pipeline + PipelineOutcome::Suspended.
                     // The synchronous execute_pipeline_binding path does
                     // not support them.
                     StepOutcome::Error(
                         "suspending steps require the pipeline execution path".to_owned(),
                     )
-                }
-                PipelineStepConfig::Log(log_step) => {
-                    publish_log_notification(
-                        self.delivery_bus.as_ref(),
-                        self.pipeline_store.as_ref(),
-                        request.context.session_id.as_deref().unwrap_or(""),
-                        request.context.request_id.as_str(),
-                        &log_step.level,
-                        log_step.logger.as_deref().or(Some(profile)),
-                        &log_step.data,
-                        request.request_log_level,
-                    );
-                    StepOutcome::Success(log_step.data.clone())
                 }
                 PipelineStepConfig::Progress(progress_step) => {
                     publish_progress_notification(
@@ -1396,7 +1027,6 @@ pub(super) fn build_step_request(
         arguments: Some(step_input.clone()),
         expr_ctx,
         progress_token: original_request.progress_token.clone(),
-        request_log_level: original_request.request_log_level,
         client_capabilities: original_request.client_capabilities.clone(),
         cancellation_token: original_request.cancellation_token.clone(),
         // Sub-steps inherit the same hint (no per-hop derivation;
@@ -1550,92 +1180,6 @@ pub(super) fn run_transform_in_sync_context(
         .join()
         .expect("transform thread panicked")
     })
-}
-
-/// Decide whether a pipeline `log` step's `notifications/message` is
-/// suppressed by the SEP-2575 per-request `request_log_level` floor:
-/// absent ⇒ suppress all (the spec MUST); present ⇒ suppress below the
-/// floor. An unrecognised level string emits under a floor.
-pub(super) fn log_step_suppressed(
-    level: &str,
-    request_log_level: Option<crate::protocol::v_2026_07_28::wire::meta::LogLevel>,
-) -> bool {
-    use crate::protocol::v_2026_07_28::wire::meta::LogLevel;
-    match request_log_level {
-        None => true,
-        Some(minimum) => LogLevel::parse_str(level)
-            .map(|msg_level| !msg_level.permits(minimum))
-            .unwrap_or(false),
-    }
-}
-
-/// Publish a `notifications/message` on a session's delivery bus.
-/// Used by the `log` pipeline step; non-suspending so the pipeline
-/// proceeds immediately to the next step after the bus accepts.
-///
-/// When `bus` is `None` (test executor without a delivery bus
-/// installed, or the runtime's bus dropped), the notification is
-/// silently swallowed — the caller's `StepOutcome::Success` is
-/// returned regardless so the pipeline doesn't break on the
-/// observability side-effect.
-///
-/// `request_log_level` carries the per-request SEP-2575 emission gate
-/// ([`log_step_suppressed`]). The backlog copy is kept under `request_id`,
-/// the request whose response carries it.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn publish_log_notification(
-    bus: Option<&std::sync::Arc<dyn super::delivery_bus::DeliveryBus>>,
-    pipeline_store: Option<&std::sync::Arc<dyn super::pipeline_store::PipelineStore>>,
-    session_id: &str,
-    request_id: &str,
-    level: &str,
-    logger: Option<&str>,
-    data: &Value,
-    request_log_level: Option<crate::protocol::v_2026_07_28::wire::meta::LogLevel>,
-) {
-    if log_step_suppressed(level, request_log_level) {
-        return;
-    }
-    // SEP-2577: Logging is deprecated. Meter each emission that passes
-    // the level floor.
-    crate::protocol::shared::deprecation::meter_deprecated_feature(
-        crate::protocol::shared::deprecation::FEATURE_LOGGING,
-    );
-    if bus.is_none() && pipeline_store.is_none() {
-        return;
-    }
-    let mut params = serde_json::Map::new();
-    params.insert("level".to_owned(), Value::String(level.to_owned()));
-    if let Some(logger) = logger {
-        params.insert("logger".to_owned(), Value::String(logger.to_owned()));
-    }
-    params.insert("data".to_owned(), data.clone());
-    let notification = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/message",
-        "params": Value::Object(params),
-    });
-    let message = super::pipeline_store::DeliveryMessage {
-        kind: super::pipeline_store::DeliveryKind::Notification,
-        jsonrpc_message: notification,
-    };
-    if let Some(store) = pipeline_store
-        && let Err(error) = store.store_pending_delivery(session_id, request_id, &message)
-    {
-        tracing::warn!(
-            session_id = %session_id,
-            error = %error,
-            "pipeline log: failed to buffer notification in the session backlog"
-        );
-    }
-    let Some(bus) = bus else { return };
-    let bus = bus.clone();
-    let session_id = session_id.to_owned();
-    tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(async move {
-            let _ = bus.publish(&session_id, message).await;
-        })
-    });
 }
 
 /// Publish a `notifications/progress` on a session's delivery bus.

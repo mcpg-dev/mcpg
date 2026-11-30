@@ -72,8 +72,8 @@ impl GatewayRuntime {
             let _ = self.plugin_registry.emit_audit_event(&event).await;
             return gate_response;
         }
-        // A binding whose pipeline carries elicitation / sampling /
-        // roots_list steps runs the suspending pipeline path, which answers
+        // A binding whose pipeline carries elicitation / gather steps
+        // runs the suspending pipeline path, which answers
         // a suspension with an MRTR `InputRequiredResult`. The synchronous
         // path (`prompt_get_result` → `dispatch_tool_call` →
         // `execute_pipeline_binding`) cannot suspend.
@@ -299,8 +299,6 @@ impl GatewayRuntime {
                     arguments: params.arguments.clone(),
                     expr_ctx: request_context.to_expr_context(profile, params.arguments.as_ref()),
                     progress_token: None,
-                    request_log_level: extract_request_log_level(params.meta.as_ref())
-                        .unwrap_or(None),
                     client_capabilities: self.client_capabilities_for_context(request_context),
                     cancellation_token: None,
                     idempotency_hint: None,
@@ -434,8 +432,6 @@ impl GatewayRuntime {
                     arguments: Some(args.clone()),
                     expr_ctx: request_context.to_expr_context(profile, Some(&args)),
                     progress_token: None,
-                    request_log_level: extract_request_log_level(params.meta.as_ref())
-                        .unwrap_or(None),
                     client_capabilities: self.client_capabilities_for_context(request_context),
                     cancellation_token: None,
                     idempotency_hint: None,
@@ -488,7 +484,6 @@ impl GatewayRuntime {
                     arguments: Some(args_value.clone()),
                     expr_ctx: request_context.to_expr_context(profile, Some(&args_value)),
                     progress_token: None,
-                    request_log_level: None,
                     client_capabilities: self.client_capabilities_for_context(request_context),
                     cancellation_token: None,
                     idempotency_hint: None,

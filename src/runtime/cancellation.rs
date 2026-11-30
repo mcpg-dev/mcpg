@@ -254,7 +254,7 @@ impl GatewayRuntime {
                     .increment(1);
                 } else if kind == cancellation_bus::CancellationKind::Request {
                     // No live token matched on this replica. The target may be
-                    // a SUSPENDED pipeline (awaiting an elicitation/sampling
+                    // a SUSPENDED pipeline (awaiting an elicitation
                     // answer) which registered no token on any replica. Locate
                     // its persisted state by the original JSON-RPC id, claim it
                     // exactly-once across replicas, and delete it.

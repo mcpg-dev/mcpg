@@ -27,7 +27,7 @@ MCPG is a protocol-authority gateway for the [Model Context Protocol](https://sp
 - Routes tool calls, prompt gets, and resource reads to **operator-defined backends**
 - Enforces **pre-dispatch authorization** with trust levels and CEL expressions
 - Resolves identity via **JWKS, OIDC/OAuth (multi-provider)**, or header assertion
-- Orchestrates **multi-step pipelines** with client interaction (elicitation, sampling)
+- Orchestrates **multi-step pipelines** with client interaction (elicitation)
 - Supports the **MCP Tasks extension** — server-directed tasks on `tools/call` with background execution, `tasks/get` polling, `tasks/update` input, and cancellation
 - Distributes state across **NATS, Redis, or in-process** backends per capability (activated via per-capability `<capability>.store` / `<bus>.bus` overrides)
 - Manages **outbound credentials** (OAuth 2.0 client_credentials, Vault dynamic DB, static) via the `credential_issuer` plugin family — backends reference issued values through `cred://<plugin_id>/<target>` URIs, with cached, auto-refreshed tokens
@@ -55,7 +55,7 @@ per capability via a nested `backend.kind:` discriminator. Common kinds:
 | `ldap` / `dynamodb` / `email` / `sftp` | Directory, key-value, mail, file transfer |
 | `openapi` | OpenAPI spec → generated tools |
 | `mock` | Static fixture response |
-| `pipeline` | Multi-step orchestration (11 step types) |
+| `pipeline` | Multi-step orchestration (15 step kinds) |
 | LLM/media family | 17 kinds — OpenAI, Azure OpenAI, Anthropic, Gemini, Stability, and OpenAI-compatible chat/embedding/image/TTS/STT |
 
 Full reference: [docs/backends.md](docs/backends.md).
@@ -146,7 +146,7 @@ mcp:
 | [docs/request-flow.md](docs/request-flow.md) | Complete request lifecycle, all routes, plugin extension points |
 | [docs/configuration.md](docs/configuration.md) | Complete configuration reference |
 | [docs/backends.md](docs/backends.md) | Backend kinds and connector plugins with examples |
-| [docs/pipelines.md](docs/pipelines.md) | Pipeline execution, 11 step types, suspension/resumption |
+| [docs/pipelines.md](docs/pipelines.md) | Pipeline execution, 15 step kinds, suspension/resumption |
 | [docs/identity-and-authorization.md](docs/identity-and-authorization.md) | JWKS, OIDC/OAuth, trust levels, CEL policy |
 | [docs/infrastructure.md](docs/infrastructure.md) | Session stores, delivery buses, pipeline stores |
 | [docs/observability.md](docs/observability.md) | Logging, Prometheus metrics, OpenTelemetry |

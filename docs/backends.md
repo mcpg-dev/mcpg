@@ -765,7 +765,7 @@ backend:
 **Execution**:
 - Executes steps sequentially
 - Each step reads from pipeline context (`arguments`, `steps`, `context`)
-- Suspending steps (elicitation, sampling) persist state and resume on client response
+- Suspending steps (elicitation, gather) persist state and resume on client response
 - First error aborts the pipeline
 
 **`sql_tx` container step (P4.1)**: Groups one or more SQL

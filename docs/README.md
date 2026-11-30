@@ -17,7 +17,7 @@ in subdirectories; compliance evidence lives under
 | [`string-interpolation.md`](string-interpolation.md) | Operator, integrator | The `${…}` interpolation grammar — env, arguments, credential, and CEL substitution |
 | [`feature-flags.md`](feature-flags.md) | Operator | The `feature_flags:` block — opt-in runtime toggles and their effects |
 | [`backends.md`](backends.md) | Integrator | All 27 backend kinds (10 general-purpose + 17 LLM) and their config |
-| [`pipelines.md`](pipelines.md) | Integrator | Multi-step pipeline orchestration (18 step kinds) |
+| [`pipelines.md`](pipelines.md) | Integrator | Multi-step pipeline orchestration (15 step kinds) |
 | [`pipeline-performance.md`](pipeline-performance.md) | Operator, SRE | Pipeline execution performance — bottleneck analysis and tuning |
 | [`identity-and-authorization.md`](identity-and-authorization.md) | Operator, security | OIDC/OAuth, JWKS, audience binding, scope guidance |
 | [`per-caller-credentials.md`](per-caller-credentials.md) | Operator, security | Per-caller `cred://` credential resolution and issuer plugins |

@@ -104,7 +104,7 @@ pub struct ServerConfig {
     /// Trust the headers a fronting proxy sets: the first `X-Forwarded-For`
     /// hop is the client IP of the anonymous rate limit and of the embedded
     /// authorization server's per-IP budgets (`/oauth/token`,
-    /// `/oauth/revoke`, `/oauth/register` and the sign-in pages), and the
+    /// `/oauth/revoke` and the sign-in pages), and the
     /// first `X-Forwarded-Host` is the host that selects the protected
     /// resource identifier in the resource metadata and in the
     /// `WWW-Authenticate` challenge. Set ONLY when a trusted reverse proxy /

@@ -436,11 +436,10 @@ are the primary extension seams.
  │  └──────────────────────────────────────────────────────────┘ │
  │  ┌──────────────────────────────────────────────────────────┐ │
  │  │  Pipeline backends (execute_pipeline)                    │ │
- │  │  Multi-step orchestration with 18 step kinds:            │ │
+ │  │  Multi-step orchestration with 15 step kinds:            │ │
  │  │  http, command, nats, kafka, grpc, graphql, mock,        │ │
- │  │  transform, plugin_transform, cel_gate, log, progress,   │ │
- │  │  sql_tx, sql_await + 4 suspending: elicitation, sampling,│ │
- │  │  roots_list, gather                                      │ │
+ │  │  transform, plugin_transform, cel_gate, progress,        │ │
+ │  │  sql_tx, sql_await + 2 suspending: elicitation, gather   │ │
  │  │  Suspending steps → serialize state → InputRequiredResult│ │
  │  └──────────────────────────────────────────────────────────┘ │
  │  Per-backend retry with configurable backoff                  │
@@ -781,7 +780,7 @@ tools/call (pipeline backend)
 
 Pipeline context flows data between steps: CEL expressions in `transform`, `cel_gate` and `input_transform` read `arguments`, `context` and `steps.<step_id>.output`.
 
-**Suspending step kinds (4):** `elicitation` (asks client for input), `sampling` (asks client for LLM completion), `roots_list` (asks client to enumerate roots), and `gather` (emits several input requests in one suspension, SEP-2322).
+**Suspending step kinds (2):** `elicitation` (asks client for input) and `gather` (emits several elicitation requests in one suspension, SEP-2322).
 
 > **Multi-instance note.** Pipeline state lives in `pipeline_store` (NATS KV
 > or Redis when clustered). The client's retry may arrive at a different
@@ -810,8 +809,8 @@ HTTP Response with Content-Type: application/json
 
 ### 8.2 Per-request SSE Response
 
-For a `tools/call` that emitted `notifications/progress` or
-`notifications/message`, when the client accepts `text/event-stream`:
+For a `tools/call` that emitted `notifications/progress`, when the client
+accepts `text/event-stream`:
 
 ```
 ProtocolHttpResponse (200, resultType "complete")

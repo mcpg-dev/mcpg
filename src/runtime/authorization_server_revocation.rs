@@ -12,9 +12,7 @@
 //! IdP.
 //!
 //! A token of another client is refused and revokes nothing; a token this
-//! server does not know answers as revoked (RFC 7009 §2.2). A client whose
-//! dynamic registration is gone cannot authenticate, and the grant its
-//! token names is revoked all the same ([`super::dcr`]). The
+//! server does not know answers as revoked (RFC 7009 §2.2). The
 //! `token_type_hint` only orders a search, and every token here is told
 //! apart by its form, so it is not read.
 //!
@@ -23,7 +21,6 @@
 use serde::Deserialize;
 
 use super::clients::Client;
-use super::dcr::Presented;
 use super::grants::{
     GRANT_TYPE_AUTHORIZATION_CODE, GrantEvent, REFRESH_TOKEN_PREFIX, store_unavailable,
 };
@@ -184,14 +181,6 @@ impl AuthorizationServer {
             revocation.context.idp = Some(login.issuer().to_owned());
         }
         revocation.result = self.revoke(form, basic_auth, &mut revocation).await;
-        // Only a token the client held revokes something; an unknown one is
-        // answered alike but does not count as using the registration.
-        if revocation.result.is_ok()
-            && !revocation.context.grant_events.is_empty()
-            && let Some(ref client_id) = revocation.context.client_id
-        {
-            self.renew_registration(client_id).await;
-        }
         revocation.record();
         revocation
     }
@@ -217,24 +206,7 @@ impl AuthorizationServer {
             client_assertion,
             ..TokenRequestForm::default()
         };
-        let client = match self.authenticate(&credentials, basic_auth).await {
-            Ok(client) => client,
-            Err(error) => {
-                let presented = token.as_deref().unwrap_or_default();
-                let presented = if presented.starts_with(REFRESH_TOKEN_PREFIX) {
-                    Presented::RefreshToken(presented)
-                } else {
-                    Presented::AccessToken(presented)
-                };
-                if let Some(event) = self
-                    .end_removed_registration(credentials.client_id.as_deref(), presented)
-                    .await
-                {
-                    revocation.context.grant_events.push(event);
-                }
-                return Err(error);
-            }
-        };
+        let client = self.authenticate(&credentials, basic_auth).await?;
         revocation.context.client_id = Some(client.client_id.clone());
         let token = token
             .filter(|token| !token.is_empty())

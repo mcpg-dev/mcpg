@@ -51,7 +51,6 @@ fn sample_request() -> BackendInvocationRequest {
         arguments: Some(serde_json::json!({})),
         expr_ctx,
         progress_token: None,
-        request_log_level: None,
         client_capabilities: crate::protocol::ClientCapabilities::default(),
         cancellation_token: None,
         idempotency_hint: None,
@@ -1390,23 +1389,6 @@ fn format_request_headers_trace_context_without_tracestate() {
     assert!(!formatted.contains("tracestate:"));
 }
 
-/// pipeline-config sentinel `0` substitutes the spec
-/// default; non-zero values pass through verbatim.
-#[test]
-fn coerce_sampling_max_tokens_sentinel_zero_yields_default() {
-    assert_eq!(
-        super::coerce_sampling_max_tokens(0),
-        crate::protocol::DEFAULT_SAMPLING_MAX_TOKENS,
-    );
-}
-
-#[test]
-fn coerce_sampling_max_tokens_passes_through_nonzero() {
-    assert_eq!(super::coerce_sampling_max_tokens(1), 1);
-    assert_eq!(super::coerce_sampling_max_tokens(2048), 2048);
-    assert_eq!(super::coerce_sampling_max_tokens(u64::MAX), u64::MAX);
-}
-
 /// SEP-1330: primitive properties accepted.
 #[test]
 fn requested_schema_accepts_primitives() {
@@ -2036,13 +2018,6 @@ fn plugin_transform_step_unknown_plugin_is_error() {
     ));
 }
 
-// ---------------------------------------------------------------------------
-// SEP-2575 — per-request logLevel suppression. publish_log_notification
-// gates `notifications/message` by the request's floor; no floor emits
-// nothing.
-// ---------------------------------------------------------------------------
-
-use crate::protocol::v_2026_07_28::wire::meta::LogLevel;
 use crate::runtime::delivery_bus::DeliveryBus;
 use crate::runtime::pipeline_store::DeliveryMessage;
 use std::sync::Mutex as StdMutex;
@@ -2052,26 +2027,6 @@ use std::sync::Mutex as StdMutex;
 #[derive(Debug, Default)]
 struct RecordingDeliveryBus {
     published: StdMutex<Vec<(String, DeliveryMessage)>>,
-}
-
-impl RecordingDeliveryBus {
-    fn count(&self) -> usize {
-        self.published.lock().unwrap().len()
-    }
-    fn levels(&self) -> Vec<String> {
-        self.published
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|(_, m)| {
-                m.jsonrpc_message
-                    .get("params")
-                    .and_then(|p| p.get("level"))
-                    .and_then(|l| l.as_str())
-                    .map(str::to_owned)
-            })
-            .collect()
-    }
 }
 
 impl DeliveryBus for RecordingDeliveryBus {
@@ -2102,47 +2057,6 @@ impl DeliveryBus for RecordingDeliveryBus {
             .push((session_id.to_owned(), message));
         Box::pin(async move { Ok(()) })
     }
-}
-
-fn emit(bus: &Arc<RecordingDeliveryBus>, level: &str, floor: Option<LogLevel>) {
-    let dyn_bus: Arc<dyn DeliveryBus> = Arc::clone(bus) as Arc<dyn DeliveryBus>;
-    super::publish_log_notification(
-        Some(&dyn_bus),
-        None,
-        "sess-1",
-        "req-1",
-        level,
-        Some("test"),
-        &serde_json::json!("hello"),
-        floor,
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn log_below_floor_is_suppressed() {
-    let bus = Arc::new(RecordingDeliveryBus::default());
-    // Floor = warning. An `info` message is below → suppressed.
-    emit(&bus, "info", Some(LogLevel::Warning));
-    assert_eq!(bus.count(), 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn log_at_or_above_floor_is_emitted() {
-    let bus = Arc::new(RecordingDeliveryBus::default());
-    // Floor = info: `info` (at) and `error` (above) emit; `debug` (below) drops.
-    emit(&bus, "debug", Some(LogLevel::Info));
-    emit(&bus, "info", Some(LogLevel::Info));
-    emit(&bus, "error", Some(LogLevel::Info));
-    assert_eq!(bus.levels(), vec!["info".to_owned(), "error".to_owned()]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn log_absent_floor_suppresses_everything() {
-    // SEP-2575 MUST: absent logLevel → emit nothing.
-    let bus = Arc::new(RecordingDeliveryBus::default());
-    emit(&bus, "emergency", None);
-    emit(&bus, "error", None);
-    assert_eq!(bus.count(), 0);
 }
 
 #[test]

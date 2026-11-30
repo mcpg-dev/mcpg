@@ -1874,6 +1874,28 @@ fn apps_offered_from_tools_picks_ui_enabled_tools() {
     );
 }
 
+/// `tools/list` reads the deprecated flat `ui/resourceUri` alias but emits
+/// only the nested `ui.resourceUri`.
+#[test]
+fn tools_list_descriptor_emits_only_the_nested_resource_uri() {
+    let tool = crate::backends::ToolDescriptor {
+        name: "legacy".to_owned(),
+        title: None,
+        description: String::new(),
+        input_schema: serde_json::json!({ "type": "object" }),
+        output_schema: None,
+        annotations: None,
+        execution: None,
+        icons: None,
+        meta: Some(serde_json::json!({ "ui/resourceUri": "ui://srv/legacy" })),
+    };
+    let wire = crate::protocol::v_2026_07_28::dispatch::tools::tool_descriptor(&tool);
+    assert_eq!(
+        wire.meta,
+        Some(serde_json::json!({ "ui": { "resourceUri": "ui://srv/legacy" } }))
+    );
+}
+
 #[test]
 fn apps_offered_from_tools_empty_when_no_ui_tools() {
     let plain = vec![crate::backends::ToolDescriptor {

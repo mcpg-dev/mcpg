@@ -47,7 +47,7 @@ POST.
 | `server/discover` → `DiscoverResult` (capabilities, extensions, `supportedVersions`, `ttlMs` / `cacheScope`) | Supported |
 | `_meta` `protocolVersion` / `clientCapabilities` | Required on every id-bearing request (HTTP 400, `-32602`); `server.enforce_request_meta: false` lifts it except on `server/discover`. `clientInfo` is optional |
 | `_meta` `serverInfo` on results | Supported on every result |
-| `_meta` `logLevel` (per-request log floor) | Supported; absent ⇒ no `notifications/message` for the request |
+| `_meta` `logLevel` | Accepted and ignored; the gateway sends no `notifications/message` (logging is deprecated) |
 | `id` MUST be string or number (null/bool/object/array rejected) | Supported |
 | `_meta.progressToken` MUST be string or non-empty number | Supported |
 | `_meta` reserved-prefix policing (second label `modelcontextprotocol` / `mcp`) | Supported |
@@ -72,19 +72,14 @@ POST.
 | MRTR `InputRequiredResult` + retry with `requestState` / `inputResponses` | Supported; single- and multi-entry | n/a |
 | A step that needs an undeclared client capability | `-32021` with `data.requiredCapabilities` (HTTP 400), or the step is skipped with `skip_if_unsupported` | n/a |
 | MRTR retry of another method or name than the one that suspended | Refused with `-32602`; the `requestState` stays unspent | n/a |
-| Steps after an MRTR resume | Run with the retry's request id, client capabilities, `logLevel` and cancellation | n/a |
-| Progress / log notifications of concurrent calls in one session | Each response carries only its own call's notifications | n/a |
+| Steps after an MRTR resume | Run with the retry's request id, client capabilities and cancellation | n/a |
+| Progress notifications of concurrent calls in one session | Each response carries only its own call's notifications | n/a |
 | `elicitation/create` (form mode) input request | Supported, gated on the request's `clientCapabilities.elicitation` (form) | n/a |
 | Accepted form-mode answer `content` | Checked against `requestedSchema`; a mismatch is refused with `-32602` | n/a |
 | `elicitation/create` (URL mode) input request | Supported, gated on `clientCapabilities.elicitation.url` | n/a |
-| `sampling/createMessage` input request | Supported, gated on `clientCapabilities.sampling` | n/a |
-| `sampling/createMessage` with `tools` / `toolChoice` | Supported; either field requires `clientCapabilities.sampling.tools` (else `-32021`) | n/a |
-| `sampling/createMessage` with `includeContext` (typed enum None/ThisServer/AllServers) | Supported, gated on `clientCapabilities.sampling.context` | n/a |
-| `sampling/createMessage` `maxTokens` always serialised (REQUIRED field) | Supported; pipeline sentinel `0` substitutes `DEFAULT_SAMPLING_MAX_TOKENS = 4096` | n/a |
-| `SamplingMessage::ToolResult.content` restricted to text/image/audio/resource | Enforced by type system | n/a |
+| `sampling/createMessage` input request | Not sent (sampling is deprecated); a `sampling` step is refused at config load | n/a |
 | `elicitation/create.requestedSchema` `PrimitiveSchemaDefinition` validation (SEP-1330, SEP-1034 defaults) | Refused at config load; a schema that reaches the runtime unchecked is rejected with `mcpg_elicitation_schema_rejected_total` | n/a |
-| `sampling/createMessage` `toolChoice`, `role`, tool shape | `toolChoice` is `{mode: auto\|required\|none}`, `role` is `user\|assistant`, each tool needs `name` + `inputSchema` `type: object`; checked at config load | n/a |
-| `roots/list` input request | Supported, gated on `clientCapabilities.roots` | n/a |
+| `roots/list` input request | Not sent (roots is deprecated); a `roots_list` step is refused at config load | n/a |
 | Incremental scope guidance (`error="insufficient_scope", scope="..."`) | Supported when auth/policy layer supplies the scopes | n/a |
 
 ## Descriptor Metadata
@@ -133,7 +128,6 @@ POST.
 | Utility | Status |
 |---|---|
 | `notifications/progress` monotonicity (per session row + token) | Enforced; non-monotonic emissions dropped + `mcpg_progress_non_monotonic_dropped_total` |
-| `notifications/message` credential redaction at emission | Enforced |
 | Pagination cursor HMAC-bound | Supported; an invalid cursor returns `-32602` |
 | Deterministic lexicographic ordering on `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list` | Supported |
 | `completion/complete` per-caller rate limit | Supported via `server.completion_rate_limit_per_sec`; 429 + counts `mcpg_completion_rate_limited_total` |

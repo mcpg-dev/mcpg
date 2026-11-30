@@ -27,8 +27,8 @@ use crate::{
 const MCP_ACCEPT_HEADER: &str = "application/json, text/event-stream";
 
 /// The request `_meta` triple: the protocol version, the client, and the
-/// client capabilities. The capabilities are the full interactive set, so a
-/// pipeline can ask the client for elicitation, sampling and roots.
+/// client capabilities. The capabilities declare elicitation, so a pipeline
+/// can ask the client for input.
 fn request_meta() -> Value {
     use crate::protocol::v_2026_07_28::wire::meta::{
         META_KEY_CLIENT_CAPABILITIES, META_KEY_CLIENT_INFO, META_KEY_PROTOCOL_VERSION,
@@ -36,11 +36,7 @@ fn request_meta() -> Value {
     serde_json::json!({
         META_KEY_PROTOCOL_VERSION: crate::protocol::SUPPORTED_PROTOCOL_VERSION,
         META_KEY_CLIENT_INFO: { "name": "test-client", "version": "1.0.0" },
-        META_KEY_CLIENT_CAPABILITIES: {
-            "elicitation": {},
-            "sampling": {},
-            "roots": { "listChanged": true }
-        }
+        META_KEY_CLIENT_CAPABILITIES: { "elicitation": {} }
     })
 }
 
@@ -1902,7 +1898,7 @@ async fn every_event_stream_disables_proxy_buffering() {
     let state = build_test_state_with_runtime_controls(
         false,
         RuntimeDebugConfig::default(),
-        vec![emitting_binding("pipeline.buffering", false)],
+        vec![emitting_binding("pipeline.buffering")],
     );
     let app = router(state, "/health", "/mcp");
 
@@ -1917,7 +1913,7 @@ async fn every_event_stream_disables_proxy_buffering() {
                 "params": {
                     "name": "pipeline.buffering",
                     "arguments": {},
-                    "_meta": { "io.modelcontextprotocol/logLevel": "debug" }
+                    "_meta": { "progressToken": "tok-buffering" }
                 }
             }),
         ))
@@ -2378,31 +2374,51 @@ async fn conformance_server_discover_returns_valid_jsonrpc_envelope() {
     assert!(body["result"]["capabilities"]["tools"].is_object());
     assert!(
         body["result"]["capabilities"].get("logging").is_none(),
-        "no log step, no logging capability: {body}"
+        "the gateway declares no logging capability: {body}"
     );
 }
 
-/// A gateway with a pipeline `log` step can send `notifications/message`,
-/// so it declares the `logging` capability.
-#[tokio::test]
-async fn discover_declares_logging_when_a_pipeline_logs() {
-    let binding = emitting_binding("pipeline.logging", false);
-    let state =
-        build_test_state_with_runtime_controls(false, RuntimeDebugConfig::default(), vec![]);
-    let mut config = (**state.config.load()).clone();
-    config.mcp.capabilities.tools.push(binding);
-    state.config.store(Arc::new(config));
-    crate::app::install_shared_services_in_process(&state);
+/// A client may still send `_meta["io.modelcontextprotocol/logLevel"]`.
+/// The gateway sends no log notifications, so it accepts the key with any
+/// value and ignores it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_log_level_is_accepted_and_ignored() {
+    let state = build_test_state_with_runtime_controls(
+        false,
+        RuntimeDebugConfig::default(),
+        vec![emitting_binding("pipeline.log_level")],
+    );
     let app = router(state, "/health", "/mcp");
 
-    let (_, response) = mcp_request(app, 1, "server/discover", None).await;
-
-    let body = response_json(response).await;
-    assert_eq!(
-        body["result"]["capabilities"]["logging"],
-        serde_json::json!({}),
-        "{body}"
-    );
+    for (id, level) in [
+        (1, serde_json::json!("debug")),
+        (2, serde_json::json!("louder")),
+        (3, serde_json::json!(3)),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(mcp_post_with(
+                &[(SUBJECT_ID_HEADER, "user-1")],
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "pipeline.log_level",
+                        "arguments": {},
+                        "_meta": { "io.modelcontextprotocol/logLevel": level }
+                    }
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "logLevel {level}");
+        let body = response_json(response).await;
+        assert_eq!(
+            body["result"]["resultType"], "complete",
+            "logLevel {level}: {body}"
+        );
+    }
 }
 
 /// Every result names the server in its `_meta`.
@@ -5011,146 +5027,6 @@ async fn a_shared_correlation_token_resumes_the_pipeline_the_request_state_names
     assert_owner_completed(&bob);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pipeline_sampling_suspends_and_resumes_through_an_input_response() {
-    use crate::config::{
-        MockBackendConfig, PipelineBackendConfig, PipelineSamplingStepConfig, PipelineStepConfig,
-        SamplingMessageConfig,
-    };
-
-    // A pipeline that suspends mid-flow for sampling/createMessage
-    // (§7 of request-flow.md).
-    let pipeline_binding = BackendConfig {
-        name: "pipeline.sampling_e2e".to_owned(),
-        title: Some("Sampling E2E Pipeline".to_owned()),
-        description: "Pipeline that suspends for sampling".to_owned(),
-        input_schema: None,
-        backend: BackendImpl::from_typed(
-            "pipeline",
-            PipelineBackendConfig {
-                pipeline_timeout_ms: 30_000,
-                steps: vec![
-                    PipelineStepConfig::backend_from_typed(
-                        "prelude".to_owned(),
-                        "mock",
-                        MockBackendConfig {
-                            response: serde_json::json!({"draft": "raw text"}),
-                            delay_ms: 0,
-                            error: false,
-                            error_message: None,
-                            passthrough: false,
-                        },
-                        None,
-                    ),
-                    PipelineStepConfig::Sampling(PipelineSamplingStepConfig {
-                        id: "summarize".to_owned(),
-                        messages: vec![SamplingMessageConfig {
-                            role: crate::protocol::SamplingRole::User,
-                            content: "Summarize the prelude".to_owned(),
-                        }],
-                        max_tokens: 128,
-                        timeout_ms: 30_000,
-                        system_prompt: None,
-                        include_context: None,
-                        temperature: None,
-                        stop_sequences: None,
-                        model_preferences: None,
-                        tools: None,
-                        tool_choice: None,
-                        meta: None,
-                        metadata: None,
-                        correlation_token: None,
-                        skip_if_unsupported: false,
-                    }),
-                    PipelineStepConfig::backend_from_typed(
-                        "finalize".to_owned(),
-                        "mock",
-                        MockBackendConfig {
-                            response: serde_json::json!({"ok": true}),
-                            delay_ms: 0,
-                            error: false,
-                            error_message: None,
-                            passthrough: false,
-                        },
-                        None,
-                    ),
-                ],
-            },
-        ),
-        governance: BackendGovernanceConfig::default(),
-        retry: None,
-        content_storage: None,
-        cache: None,
-        quotas: None,
-        prompt_arguments: None,
-        uri: None,
-        mime_type: None,
-        watch: None,
-        uri_template: None,
-        variable_completions: None,
-        annotations: None,
-        output_schema: None,
-        task_support: None,
-        icons: None,
-        descriptor_meta: None,
-        resource_size: None,
-        resource_annotations: None,
-        mcp_app_url: None,
-    };
-
-    let state = build_test_state_with_runtime_controls(
-        false,
-        RuntimeDebugConfig {
-            default_allow_private_backends: true,
-            ..RuntimeDebugConfig::default()
-        },
-        vec![pipeline_binding],
-    );
-    let app = router(state, "/health", "/mcp");
-
-    let (app, response) = mcp_request(
-        app,
-        7,
-        "tools/call",
-        Some(serde_json::json!({
-            "name": "pipeline.sampling_e2e",
-            "arguments": {}
-        })),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let suspended = response_json(response).await;
-    let (request_state, key) = input_required_parts(&suspended);
-    assert_eq!(
-        suspended["result"]["inputRequests"][&key]["method"],
-        "sampling/createMessage"
-    );
-
-    // The client answers with a CreateMessageResult.
-    let (_, resumed) = mcp_request(
-        app,
-        8,
-        "tools/call",
-        Some(mrtr_retry_params(
-            "pipeline.sampling_e2e",
-            serde_json::json!({}),
-            &request_state,
-            &key,
-            serde_json::json!({
-                "role": "assistant",
-                "content": {"type": "text", "text": "A summary."},
-                "model": "test-model",
-                "stopReason": "endTurn"
-            }),
-        )),
-    )
-    .await;
-    assert_eq!(resumed.status(), StatusCode::OK);
-    let resumed = response_json(resumed).await;
-    assert_eq!(resumed["result"]["resultType"], "complete", "{resumed}");
-    assert!(resumed["result"]["content"].is_array(), "{resumed}");
-}
-
 #[tokio::test]
 async fn delivery_bus_subscription_receives_published_messages() {
     // The in-process delivery bus subscription works through the runtime.
@@ -5166,8 +5042,8 @@ async fn delivery_bus_subscription_receives_published_messages() {
         kind: crate::runtime::pipeline_store::DeliveryKind::Notification,
         jsonrpc_message: serde_json::json!({
             "jsonrpc": "2.0",
-            "method": "notifications/message",
-            "params": {"level": "info", "data": "test"}
+            "method": "notifications/tools/list_changed",
+            "params": {}
         }),
     };
     runtime
@@ -7054,7 +6930,7 @@ fn t4_07_www_authenticate_includes_insufficient_scope_hint() {
     let mut response = axum::http::StatusCode::UNAUTHORIZED.into_response();
     response.headers_mut().insert(
         HeaderName::from_static(INSUFFICIENT_SCOPE_HEADER),
-        HeaderValue::from_static("tools.call sampling.read"),
+        HeaderValue::from_static("tools.call prompts.read"),
     );
     let response =
         with_www_authenticate_challenge(response, true, TEST_PRM_URL, None, None, None, None);
@@ -7066,7 +6942,7 @@ fn t4_07_www_authenticate_includes_insufficient_scope_hint() {
         .unwrap()
         .to_owned();
     assert!(value.contains("error=\"insufficient_scope\""));
-    assert!(value.contains("scope=\"tools.call sampling.read\""));
+    assert!(value.contains("scope=\"tools.call prompts.read\""));
     // Internal header must never reach the wire.
     assert!(
         response
@@ -9470,7 +9346,7 @@ async fn a_tool_call_whose_client_leaves_still_completes_its_idempotency_record(
 /// `delay_ms`, run on the blocking dispatch path.
 fn slow_pipeline_binding(delay_ms: u64) -> BackendConfig {
     use crate::config::{MockBackendConfig, PipelineBackendConfig, PipelineStepConfig};
-    let mut binding = emitting_binding("slow.pipeline", false);
+    let mut binding = emitting_binding("slow.pipeline");
     binding.backend = BackendImpl::from_typed(
         "pipeline",
         PipelineBackendConfig {
@@ -9930,9 +9806,7 @@ async fn tools_call_suspension_emits_input_required_result() {
                     // on each request.
                     "_meta": {
                         "io.modelcontextprotocol/clientCapabilities": {
-                            "elicitation": {},
-                            "sampling": {},
-                            "roots": { "listChanged": true }
+                            "elicitation": {}
                         }
                     }
                 }
@@ -9980,41 +9854,26 @@ async fn tools_call_suspension_emits_input_required_result() {
     assert_eq!(req["params"]["message"], "Please confirm");
 }
 
-/// Build a pipeline binding that emits request-scoped
-/// notifications: a `log` step (always emits `notifications/message`)
-/// optionally followed by a `progress` step (emits
-/// `notifications/progress` only when the client supplied a progress
-/// token) and a terminating mock step so the call completes.
-fn emitting_binding(name: &str, with_progress: bool) -> BackendConfig {
-    emitting_binding_logging(name, with_progress, "starting work", 0)
+/// Build a pipeline binding that emits a request-scoped notification: a
+/// `progress` step (emits `notifications/progress` when the client
+/// supplied a progress token) and a terminating mock step so the call
+/// completes.
+fn emitting_binding(name: &str) -> BackendConfig {
+    emitting_binding_with(name, "halfway", 0)
 }
 
-/// [`emitting_binding`] with the logged `data` and the delay of the
+/// [`emitting_binding`] with the progress `message` and the delay of the
 /// terminating mock step chosen by the caller.
-fn emitting_binding_logging(
-    name: &str,
-    with_progress: bool,
-    data: &str,
-    delay_ms: u64,
-) -> BackendConfig {
+fn emitting_binding_with(name: &str, message: &str, delay_ms: u64) -> BackendConfig {
     use crate::config::{
-        MockBackendConfig, PipelineBackendConfig, PipelineLogStepConfig,
-        PipelineProgressStepConfig, PipelineStepConfig,
+        MockBackendConfig, PipelineBackendConfig, PipelineProgressStepConfig, PipelineStepConfig,
     };
-    let mut steps = vec![PipelineStepConfig::Log(PipelineLogStepConfig {
-        id: "log_start".to_owned(),
-        level: "info".to_owned(),
-        logger: Some("emitter".to_owned()),
-        data: serde_json::json!(data),
+    let mut steps = vec![PipelineStepConfig::Progress(PipelineProgressStepConfig {
+        id: "halfway".to_owned(),
+        progress: 1.0,
+        total: Some(2.0),
+        message: Some(message.to_owned()),
     })];
-    if with_progress {
-        steps.push(PipelineStepConfig::Progress(PipelineProgressStepConfig {
-            id: "halfway".to_owned(),
-            progress: 1.0,
-            total: Some(2.0),
-            message: Some("halfway".to_owned()),
-        }));
-    }
     steps.push(PipelineStepConfig::backend_from_typed(
         "finish".to_owned(),
         "mock",
@@ -10030,7 +9889,7 @@ fn emitting_binding_logging(
     BackendConfig {
         name: name.to_owned(),
         title: Some("Emitting tool".to_owned()),
-        description: "Pipeline that emits log/progress then completes".to_owned(),
+        description: "Pipeline that emits progress then completes".to_owned(),
         input_schema: None,
         backend: BackendImpl::from_typed(
             "pipeline",
@@ -10065,10 +9924,9 @@ fn emitting_binding_logging(
 async fn tools_call_emitting_tool_streams_notifications_then_result() {
     // A `tools/call` against a tool that emits request-scoped
     // notifications returns `text/event-stream`: the
-    // `notifications/message` (and `notifications/progress`) frames
-    // followed by a terminal JSON-RPC result frame, with no SSE `id:`
-    // field.
-    let binding = emitting_binding("pipeline.emitting", true);
+    // `notifications/progress` frame followed by a terminal JSON-RPC
+    // result frame, with no SSE `id:` field.
+    let binding = emitting_binding("pipeline.emitting");
     let state = build_test_state_with_runtime_controls(
         false,
         RuntimeDebugConfig {
@@ -10091,8 +9949,7 @@ async fn tools_call_emitting_tool_streams_notifications_then_result() {
                     "arguments": {},
                     "_meta": {
                         "io.modelcontextprotocol/clientCapabilities": {},
-                        "io.modelcontextprotocol/logLevel": "debug",
-                        "io.modelcontextprotocol/progressToken": "tok-1"
+                        "progressToken": "tok-1"
                     }
                 }
             }),
@@ -10128,13 +9985,6 @@ async fn tools_call_emitting_tool_streams_notifications_then_result() {
         "expected notification frame(s) + terminal result, got {}: {text}",
         frames.len()
     );
-    // A notifications/message frame is present (the log step).
-    assert!(
-        frames
-            .iter()
-            .any(|f| f["method"] == "notifications/message"),
-        "expected a notifications/message frame, body:\n{text}"
-    );
     // A notifications/progress frame is present (the progress step,
     // gated on the supplied progressToken).
     assert!(
@@ -10162,8 +10012,8 @@ async fn concurrent_calls_in_one_session_get_only_their_own_notifications() {
             ..RuntimeDebugConfig::default()
         },
         vec![
-            emitting_binding_logging("pipeline.slow", true, "from slow", 400),
-            emitting_binding_logging("pipeline.fast", true, "from fast", 50),
+            emitting_binding_with("pipeline.slow", "from slow", 400),
+            emitting_binding_with("pipeline.fast", "from fast", 50),
         ],
     );
     let app = router(state, "/health", "/mcp");
@@ -10179,8 +10029,7 @@ async fn concurrent_calls_in_one_session_get_only_their_own_notifications() {
                     "arguments": {},
                     "_meta": {
                         "io.modelcontextprotocol/clientCapabilities": {},
-                        "io.modelcontextprotocol/logLevel": "debug",
-                        "io.modelcontextprotocol/progressToken": token
+                        "progressToken": token
                     }
                 }
             }),
@@ -10204,12 +10053,12 @@ async fn concurrent_calls_in_one_session_get_only_their_own_notifications() {
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
         let frames = frames(&bytes);
-        let logs: Vec<&Value> = frames
+        let messages: Vec<&Value> = frames
             .iter()
-            .filter(|f| f["method"] == "notifications/message")
-            .map(|f| &f["params"]["data"])
+            .filter(|f| f["method"] == "notifications/progress")
+            .map(|f| &f["params"]["message"])
             .collect();
-        assert_eq!(logs, vec![&serde_json::json!(own_data)], "{frames:?}");
+        assert_eq!(messages, vec![&serde_json::json!(own_data)], "{frames:?}");
         let tokens: Vec<&Value> = frames
             .iter()
             .filter(|f| f["method"] == "notifications/progress")
@@ -10690,9 +10539,7 @@ async fn mrtr_resumption_completes_pipeline() {
                     "arguments": {},
                     "_meta": {
                         "io.modelcontextprotocol/clientCapabilities": {
-                            "elicitation": {},
-                            "sampling": {},
-                            "roots": { "listChanged": true }
+                            "elicitation": {}
                         }
                     }
                 }
@@ -10857,9 +10704,7 @@ async fn mrtr_resumption_propagates_client_error_to_step_result() {
                     "arguments": {},
                     "_meta": {
                         "io.modelcontextprotocol/clientCapabilities": {
-                            "elicitation": {},
-                            "sampling": {},
-                            "roots": { "listChanged": true }
+                            "elicitation": {}
                         }
                     }
                 }
@@ -12784,7 +12629,7 @@ async fn post_with_json_only_accept_is_not_upgraded_to_sse() {
     let state = build_test_state_with_runtime_controls(
         false,
         RuntimeDebugConfig::default(),
-        vec![emitting_binding("pipeline.json_only", false)],
+        vec![emitting_binding("pipeline.json_only")],
     );
     let app = router(state, "/health", "/mcp");
 
@@ -12795,7 +12640,7 @@ async fn post_with_json_only_accept_is_not_upgraded_to_sse() {
         "params": {
             "name": "pipeline.json_only",
             "arguments": {},
-            "_meta": { "io.modelcontextprotocol/logLevel": "debug" }
+            "_meta": { "progressToken": "tok-json-only" }
         }
     });
     body["params"]["_meta"]

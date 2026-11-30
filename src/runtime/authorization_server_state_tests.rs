@@ -544,7 +544,7 @@ async fn an_unavailable_state_fails_every_operation() {
             .await
             .is_err()
     );
-    assert!(state.incr(&keys::dcr_count(), 1, None).await.is_err());
+    assert!(state.incr(&keys::link_rate("p", 1), 1, None).await.is_err());
     assert!(state.try_lease(&keys::idp_lease("p"), TTL).await.is_err());
 }
 
@@ -594,16 +594,16 @@ async fn a_listing_returns_what_opens_under_the_prefix() {
 async fn counters_add_up_unsealed() {
     let kv = memory();
     let state = state_over(&kv, &keyring(&[("k1", 1)]), ISSUER);
-    let key = keys::dcr_rate("203.0.113.9", 494_000);
+    let key = keys::link_rate("alice@example.com", 494_000);
     assert_eq!(state.incr(&key, 1, Some(TTL)).await.expect("incr"), 1);
     assert_eq!(state.incr(&key, 1, Some(TTL)).await.expect("incr"), 2);
     assert_eq!(
         state
-            .incr(&keys::dcr_rate("203.0.113.9", 494_001), 1, Some(TTL))
+            .incr(&keys::link_rate("alice@example.com", 494_001), 1, Some(TTL))
             .await
             .expect("incr"),
         1,
-        "each clock hour counts on its own"
+        "each window counts on its own"
     );
     assert_eq!(
         &kv.get(key.as_str())
@@ -614,8 +614,8 @@ async fn counters_add_up_unsealed() {
         b"2"
     );
     assert!(
-        !key.as_str().contains("203.0.113.9"),
-        "the address is hashed"
+        !key.as_str().contains("alice@example.com"),
+        "the principal is hashed"
     );
 }
 
@@ -785,21 +785,6 @@ async fn every_record_type_round_trips() {
     .await;
     round_trip(
         &state,
-        keys::dcr_client("mcpgdcr_ABC").expect("valid id"),
-        DcrClientRecord {
-            client_id: "mcpgdcr_ABC".to_owned(),
-            client_id_issued_at: 9,
-            client_name: None,
-            redirect_uris: vec!["http://127.0.0.1/cb".to_owned()],
-            grant_types: vec!["authorization_code".to_owned()],
-            response_types: vec!["code".to_owned()],
-            application_type: Some("native".to_owned()),
-            dpop_bound_access_tokens: true,
-        },
-    )
-    .await;
-    round_trip(
-        &state,
         keys::link("link-id"),
         LinkRecord {
             principal: "p".to_owned(),
@@ -890,12 +875,63 @@ fn grant_ids_are_128_bit_hex() {
     );
 }
 
-#[test]
-fn a_registration_key_takes_only_a_registration_id() {
-    assert!(keys::dcr_client("mcpgdcr_AbC-1").is_some());
-    for bad in ["", "a/b", "../x", "a b", &"a".repeat(65)] {
-        assert!(keys::dcr_client(bad).is_none(), "{bad}");
+/// Records a dynamic client registration left in the store (`dcr/…`,
+/// `dcr_count`, `dcr_rate/…`) are never read, and the records beside them
+/// open as before; a record naming the `dcr` client kind decodes as
+/// [`ClientKind::Unsupported`].
+#[tokio::test]
+async fn records_of_dynamic_registration_left_in_the_store_are_ignored() {
+    /// A record as an older gateway wrote it.
+    #[derive(Serialize, Deserialize)]
+    #[serde(transparent)]
+    struct Stored(serde_json::Value);
+    impl StateRecord for Stored {}
+
+    let kv = memory();
+    let state = state_over(&kv, &keyring(&[("k1", 1)]), ISSUER);
+    let registration = Stored(serde_json::json!({
+        "client_id": "mcpgdcr_ABC",
+        "client_id_issued_at": 9,
+        "redirect_uris": ["http://127.0.0.1/cb"],
+        "grant_types": ["authorization_code", "refresh_token"],
+    }));
+    let sealed = state
+        .seal_record("dcr/mcpgdcr_ABC", &registration)
+        .expect("seal");
+    for (key, bytes) in [
+        ("dcr/mcpgdcr_ABC", sealed),
+        ("dcr_count", Bytes::from_static(b"1")),
+        ("dcr_rate/494000/x", Bytes::from_static(b"3")),
+    ] {
+        kv.put(&format!("{STATE_PREFIX}{key}"), bytes, None)
+            .await
+            .expect("plant");
     }
+
+    let gid = GrantId::generate().expect("gid");
+    let mut stored = serde_json::to_value(grant("p")).expect("json");
+    stored["client_id"] = serde_json::json!("mcpgdcr_ABC");
+    stored["client_kind"] = serde_json::json!("dcr");
+    let sealed = state
+        .seal_record(keys::grant(&gid).logical(), &Stored(stored))
+        .expect("seal");
+    kv.put(keys::grant(&gid).as_str(), sealed, None)
+        .await
+        .expect("plant");
+    let grant = state
+        .get(&keys::grant(&gid))
+        .await
+        .expect("store")
+        .expect("the dcr grant opens");
+    assert_eq!(grant.client_kind, ClientKind::Unsupported);
+    assert_eq!(grant.client_id, "mcpgdcr_ABC");
+
+    let transaction: ClientSnapshot = serde_json::from_value(serde_json::json!({
+        "client_id": "mcpgdcr_ABC",
+        "kind": "dcr",
+    }))
+    .expect("a dcr sign-in decodes");
+    assert_eq!(transaction.kind, ClientKind::Unsupported);
 }
 
 #[test]

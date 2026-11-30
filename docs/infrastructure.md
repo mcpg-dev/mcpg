@@ -242,7 +242,7 @@ The delivery bus is selected automatically based on available infrastructure:
 
 ### Pending Deliveries
 
-A `log` or `progress` pipeline step stores its notification as a **pending
+A `progress` pipeline step stores its notification as a **pending
 delivery** keyed by the session and the gateway request id. After a
 `tools/call` returns, the transport drains that request's backlog with
 `take_pending_deliveries(session_id, request_id)` and, when there are any,
@@ -257,7 +257,7 @@ buffered is dropped.
 enum DeliveryKind {
     ProgressNotification, // notifications/progress
     ResourceUpdated,      // notifications/resources/updated
-    Notification,         // list_changed, notifications/tasks, notifications/message
+    Notification,         // list_changed, notifications/tasks
 }
 ```
 

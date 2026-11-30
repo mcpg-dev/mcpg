@@ -24,7 +24,7 @@ Each YAML carries a `# yaml-language-server: $schema=./config.schema.json` heade
 | [`interactive-login-okta.yaml`](interactive-login-okta.yaml) | Embedded authorization server with Okta: EMA ID-JAGs, interactive sign-in for Claude Code / VS Code / CLIs, and a Cross App Access upstream per user. Enterprise license (`sso.interactive_login`). |
 | [`personal-agent-company.yaml`](personal-agent-company.yaml) | The MCP server a Personal Agent Protocol Company lists in its `poppy.json`: the Company's Session Tokens with Bearer and DPoP, `sign_in_required`, `poppy.json`, and a refund tool that the User confirms as an operation before it runs. DPoP needs a license with `oauth.dpop` (Enterprise). |
 | [`mcp-apps.yaml`](mcp-apps.yaml) | MCP Apps: front Apps-capable servers (passthrough, capability advertisement, tighten-only CSP) and author UIs from config. |
-| [`mcp-events-chatgpt.yaml`](mcp-events-chatgpt.yaml) | MCP Events for a ChatGPT developer-mode test: a cron event type and an on-demand signed inbound type, file stores, and ChatGPT sign-in through the embedded authorization server with dynamic client registration. Short-lived; non-production license declaration. |
+| [`mcp-events-chatgpt.yaml`](mcp-events-chatgpt.yaml) | MCP Events for a ChatGPT developer-mode test: a cron event type and an on-demand signed inbound type, file stores, and ChatGPT sign-in through the embedded authorization server with a Client ID Metadata Document. Short-lived; non-production license declaration. |
 
 ## How they're meant to be used
 

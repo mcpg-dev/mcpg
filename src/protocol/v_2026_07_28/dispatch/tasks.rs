@@ -183,7 +183,6 @@ pub(crate) async fn dispatch_tasks_update(
         request_state,
         input_responses: params.input_responses.clone(),
         retry_of: None,
-        request_log_level: None,
     };
     let resume_response =
         dispatch_mrtr_resumption(ctx, runtime, services, request_id.clone(), resume).await;

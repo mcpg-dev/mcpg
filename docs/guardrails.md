@@ -81,7 +81,7 @@ A traditional API gateway guards well-defined REST/gRPC endpoints. An MCP gatewa
 - Tool arguments are arbitrary JSON defined by schema, not fixed path parameters
 - Pipelines compose N tools into one invocation — the guardrail needs to see the chain, not just individual calls
 - The consumer is an AI model, not a human developer — so user intent verification takes a fundamentally different form
-- Elicitation and sampling steps already create a server-to-client request path that can be repurposed for approval flows
+- Elicitation steps already create a server-to-client request path that can be repurposed for approval flows
 
 ---
 
@@ -321,7 +321,7 @@ This is where MCPG's existing pipeline suspension infrastructure becomes powerfu
 8. Gateway resumes execution with the original or modified arguments
 9. Result is delivered to the client via SSE (same as pipeline resumption)
 
-This reuses the entire suspend/resume infrastructure already built for elicitation and sampling steps, including:
+This reuses the entire suspend/resume infrastructure already built for elicitation steps, including:
 - Pipeline store persistence (InMemory / NatsKV / Redis)
 - Delivery bus for cross-instance routing
 - CAS fencing for exactly-once resumption

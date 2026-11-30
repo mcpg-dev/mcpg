@@ -79,10 +79,9 @@ pub use backend::{
     GatherInputConfig, HttpBackendConfig, HttpBackendMethod, KafkaBackendConfig, MockBackendConfig,
     NatsBackendConfig, PipelineBackendConfig, PipelineBackendStepConfig, PipelineCelGateStepConfig,
     PipelineElicitationMode, PipelineElicitationStepConfig, PipelineGatherStepConfig,
-    PipelineLogStepConfig, PipelineProgressStepConfig, PipelineRootsListStepConfig,
-    PipelineSamplingStepConfig, PipelineSqlAwaitStepConfig, PipelineSqlTxNestedStep,
+    PipelineProgressStepConfig, PipelineSqlAwaitStepConfig, PipelineSqlTxNestedStep,
     PipelineSqlTxStepConfig, PipelineStepConfig, PipelineTransformStepConfig, PromptArgumentConfig,
-    RetryConfig, SamplingMessageConfig, binding_icons,
+    RetryConfig, binding_icons,
 };
 pub use capability_state::{
     CancellationConfig, ConflictPolicy, DeliveryConfig, IdempotencyConfig, IdempotencyScopeKind,
@@ -188,7 +187,7 @@ fn env_key_root(key: &str) -> String {
 /// (`<<: *anchor`) are applied, and a top-level key that starts with `x-`
 /// is set aside, so a file can keep shared anchors in an `x-` block (as in
 /// Compose files). Below the top level an `x-` key is an ordinary field name.
-// Eq is not derived: the sampling pipeline step carries an f64 temperature field.
+// Eq is not derived: the progress pipeline step carries f64 fields.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {

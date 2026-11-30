@@ -1267,16 +1267,6 @@ fn expand_license_field(
 /// The token of the `license:` block, if one is configured.
 fn configured_token(config: &AppConfig) -> anyhow::Result<Option<String>> {
     let cfg: &LicenseConfig = &config.license;
-    if cfg
-        .pubkey_pem
-        .as_deref()
-        .is_some_and(|p| !p.trim().is_empty())
-    {
-        tracing::warn!(
-            "license.pubkey_pem is deprecated and ignored: a licence verifies only against the \
-             MCPG issuer keys compiled into this build"
-        );
-    }
     let secrets = SecretsSource::from_config(&config.gateway.secrets);
     let token = expand_license_field("token", cfg.token.as_deref(), &secrets)?;
     let inline = token.as_deref().map(str::trim).filter(|t| !t.is_empty());
@@ -2286,42 +2276,20 @@ mod tests {
     }
 
     /// The trust anchor is compiled in: a licence a customer signs with a key
-    /// of their own does not verify, whatever `pubkey_pem` names.
+    /// of their own does not verify.
     #[test]
     fn a_licence_signed_by_a_key_outside_the_embedded_set_is_refused() {
         use ed25519_dalek::SigningKey;
-        use ed25519_dalek::pkcs8::EncodePublicKey;
 
         let own_key = SigningKey::generate(&mut rand::rng());
         let token = test_override::sign(&claims_for("enterprise", AUDIENCE_GATEWAY), &own_key);
-        let pem = own_key
-            .verifying_key()
-            .to_public_key_pem(Default::default())
-            .unwrap();
-        let block = format!(
-            "license:\n  token: {token}\n  pubkey_pem: |\n{}",
-            pem.lines()
-                .map(|l| format!("    {l}\n"))
-                .collect::<String>()
-        );
+        let block = format!("license:\n  token: {token}\n");
         let cfg = config_with_plugins(&["dev.mcpg.cluster.redis"], &block);
         let err = format!("{:#}", enforce_license_gate(&cfg).unwrap_err());
         assert!(
             err.contains("not signed by an MCPG licence issuer key"),
             "{err}"
         );
-    }
-
-    /// `pubkey_pem` anchors nothing, so a value it cannot even parse does not
-    /// stop an MCPG-signed licence.
-    #[test]
-    fn pubkey_pem_is_ignored() {
-        let block = format!(
-            "{}  pubkey_pem: not-a-key\n",
-            license_yaml_for("enterprise")
-        );
-        let cfg = config_with_plugins(&["dev.mcpg.cluster.redis"], &block);
-        enforce_license_gate(&cfg).expect("pubkey_pem plays no part");
     }
 
     /// A cloud licence is not a self-host gateway licence, even when its key
@@ -2467,9 +2435,6 @@ mod tests {
                 continue;
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if cfg.license.pubkey_pem.is_some() {
-                failures.push(format!("{name}: still sets the ignored license.pubkey_pem"));
-            }
             cfg.license.token = None;
             cfg.license.token_file = Some(token_file.clone());
             match resolve_claims(&cfg).and_then(|claims| {

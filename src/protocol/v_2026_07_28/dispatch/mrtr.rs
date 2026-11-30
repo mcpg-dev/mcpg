@@ -8,7 +8,6 @@ use crate::protocol::v_2026_07_28::dispatch::support::{
     handler_client_error, handler_internal_error, map_request_state_decode_error,
     stamp_complete_result_type,
 };
-use crate::protocol::v_2026_07_28::wire::meta::LogLevel;
 use crate::runtime::RequestContext;
 use crate::runtime::pipeline_store::PipelineSurface;
 use crate::runtime::shared_services::SharedServices;
@@ -23,8 +22,6 @@ pub(crate) struct MrtrResumption {
     /// the request that suspended. `None` when the retry names no request
     /// (`tasks/update`).
     pub(crate) retry_of: Option<(PipelineSurface, String)>,
-    /// The retry's `_meta` log level (SEP-2575).
-    pub(crate) request_log_level: Option<LogLevel>,
 }
 
 impl MrtrResumption {
@@ -40,20 +37,12 @@ impl MrtrResumption {
             request_state: request_state?.to_owned(),
             input_responses: input_responses?.clone(),
             retry_of: None,
-            request_log_level: None,
         })
     }
 
-    /// The resumption as the retry of `surface` request `name`, whose
-    /// `_meta` is `meta`.
-    pub(crate) fn retrying(
-        mut self,
-        surface: PipelineSurface,
-        name: &str,
-        meta: Option<&Value>,
-    ) -> Self {
+    /// The resumption as the retry of `surface` request `name`.
+    pub(crate) fn retrying(mut self, surface: PipelineSurface, name: &str) -> Self {
         self.retry_of = Some((surface, name.to_owned()));
-        self.request_log_level = crate::runtime::extract_request_log_level(meta).unwrap_or(None);
         self
     }
 
@@ -63,7 +52,6 @@ impl MrtrResumption {
                 .retry_of
                 .as_ref()
                 .map(|(surface, name)| (*surface, name.as_str())),
-            request_log_level: self.request_log_level,
         }
     }
 }

@@ -547,18 +547,12 @@ fn consent_html(page: &ConsentPage, request_id: &str) -> String {
     let service = escape(&page.service_name);
     let client = escape(&page.client_name);
     let idp = escape(&page.idp_name);
-    let unverified = matches!(page.client_kind, ClientKind::Cimd | ClientKind::Dcr);
+    let unverified = page.client_kind != ClientKind::Static;
     let mut body = format!("<h1>Sign in to {service}</h1>\n<p><strong>{client}</strong>");
     if unverified {
         body.push_str("<span class=\"badge\">unverified</span>");
     }
     body.push_str(&format!(" wants to use {service} for you.</p>\n"));
-    if page.client_kind == ClientKind::Dcr {
-        body.push_str(
-            "<p class=\"muted\">This application registered itself with this gateway: its name \
-             is its own claim, and nobody has checked it.</p>\n",
-        );
-    }
     if let Some(ref host) = page.client_host {
         body.push_str(&format!(
             "<p>This application is published at <strong>{}</strong>.</p>\n",

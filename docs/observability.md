@@ -40,15 +40,12 @@ when the operator omits `logs.sinks`. Setting `logs.enabled: false`
 or providing only plugin sinks suppresses the built-in OS-stream
 emitter.
 
-### Per-Request Log Level
+### MCP Log Messages
 
-A request's `_meta` key `io.modelcontextprotocol/logLevel` sets the floor for
-the `notifications/message` that request emits; a request without it gets
-none. Supported levels (ordered):
-
-```
-debug < info < notice < warning < error < critical < alert < emergency
-```
+The gateway sends no MCP `notifications/message` to clients: MCP 2026-07-28
+deprecates logging. Its logs go to the sinks above and to OpenTelemetry. A
+request's `_meta` key `io.modelcontextprotocol/logLevel` is accepted and
+ignored.
 
 ### Logging Guidelines
 

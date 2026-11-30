@@ -216,13 +216,10 @@ kinds**, each a flat `kind:` discriminator with `id:` plus its own fields:
 | `transform` | CEL expression over context | No |
 | `plugin_transform` | Reshape context via a named transform plugin (e.g. JSONata) | No |
 | `cel_gate` | CEL guard condition | No |
-| `log` | Emit `notifications/message` for the request (per-request `logLevel` floor) | No |
 | `progress` | Emit `notifications/progress` (when a `progressToken` is present) | No |
 | `sql_tx` | Nested transactional SQL container on a referenced `sql` backend | No |
 | `sql_await` | Fire-and-wait against a `sql` backend's `await` runtime | No |
 | `elicitation` | Server→Client prompt for input | **Yes** |
-| `sampling` | Server→Client LLM sampling | **Yes** |
-| `roots_list` | Server→Client `roots/list` request | **Yes** |
 | `gather` | Multi-entry MRTR — several input requests in one suspension (SEP-2322) | **Yes** |
 
 Suspending steps serialize pipeline state to the pipeline store and answer the `tools/call` with an `InputRequiredResult`; the pipeline resumes when the client calls again with the `requestState` and its `inputResponses`.
@@ -281,7 +278,7 @@ Background task (`runtime/pipeline_reaper.rs`) that periodically sweeps expired 
 
 ## Observability
 
-- **Logging**: Structured JSON or pretty format. Multi-sink (stdout, stderr, file). Per-request MCP log floor (`_meta` `logLevel`).
+- **Logging**: Structured JSON or pretty format. Multi-sink (stdout, stderr, file). No MCP `notifications/message`: a request's `_meta` `logLevel` is accepted and ignored.
 - **Metrics**: Prometheus exporter on `/metrics`. 18+ metrics covering requests, backends, sessions, policy, pipelines, plugins, and reaper.
 - **Tracing**: OpenTelemetry OTLP exporter with per-request span propagation.
 

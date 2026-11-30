@@ -59,7 +59,7 @@ pub struct PipelineExecutionState {
     pub suspended_at: Option<DateTime<Utc>>,
     pub pipeline_timeout_ms: u64,
 
-    /// Elicitation/sampling tracking.
+    /// Elicitation tracking.
     pub pending_server_request_id: Option<String>,
     pub elicitation_timeout_ms: Option<u64>,
 
@@ -1031,7 +1031,7 @@ mod tests {
         store.delivery_ttl = std::time::Duration::from_millis(20);
         let msg = DeliveryMessage {
             kind: DeliveryKind::Notification,
-            jsonrpc_message: serde_json::json!({"method": "notifications/message"}),
+            jsonrpc_message: serde_json::json!({"method": "notifications/tools/list_changed"}),
         };
         for session in ["gone-1", "gone-2", "gone-3"] {
             store.store_pending_delivery(session, "req", &msg).unwrap();

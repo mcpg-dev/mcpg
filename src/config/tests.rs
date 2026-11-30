@@ -3493,25 +3493,13 @@ fn pipeline_step_is_suspending_classification() {
         correlation_token: None,
         skip_if_unsupported: false,
     });
-    let sampling = PipelineStepConfig::Sampling(PipelineSamplingStepConfig {
-        id: "s".to_owned(),
-        messages: vec![SamplingMessageConfig {
-            role: crate::protocol::SamplingRole::User,
-            content: "hi".to_owned(),
+    let gather = PipelineStepConfig::Gather(crate::config::PipelineGatherStepConfig {
+        id: "g".to_owned(),
+        inputs: vec![crate::config::GatherInputConfig::Elicitation {
+            correlation_token: "q".to_owned(),
+            message: "hi".to_owned(),
+            requested_schema: None,
         }],
-        max_tokens: 100,
-        timeout_ms: 1000,
-        system_prompt: None,
-        include_context: None,
-        temperature: None,
-        stop_sequences: None,
-        model_preferences: None,
-        tools: None,
-        tool_choice: None,
-        meta: None,
-        metadata: None,
-        correlation_token: None,
-        skip_if_unsupported: false,
     });
     let mock = PipelineStepConfig::backend_from_typed(
         "m".to_owned(),
@@ -3526,7 +3514,7 @@ fn pipeline_step_is_suspending_classification() {
         None,
     );
     assert!(elicit.is_suspending());
-    assert!(sampling.is_suspending());
+    assert!(gather.is_suspending());
     assert!(!mock.is_suspending());
 }
 
@@ -4985,9 +4973,8 @@ fn validate_single_tool(tool: &str) -> anyhow::Result<()> {
 
 /// Config load refuses the input-gathering steps the MCP 2026-07-28 wire
 /// refuses: a form without `requested_schema`, a URL mode without an
-/// http(s) `url`, a schema outside `PrimitiveSchemaDefinition`, a gather
-/// elicitation without a schema, and a sampling tool that is not an MCP
-/// `Tool`. A tool `input_schema` of a type other than `object` and a
+/// http(s) `url`, a schema outside `PrimitiveSchemaDefinition`, and a
+/// gather elicitation without a schema. A tool `input_schema` of a type other than `object` and a
 /// binding icon with a bad theme are refused too.
 #[test]
 fn input_gathering_steps_are_checked_at_config_load() {
@@ -5023,19 +5010,10 @@ fn input_gathering_steps_are_checked_at_config_load() {
             "- kind: gather\n  id: g\n  inputs:\n    - kind: elicitation\n      correlation_token: t\n      message: m\n",
             "requested_schema",
         ),
-        (
-            "- kind: sampling\n  id: s\n  messages: [{ role: user, content: hi }]\n  tools: [{ name: calc }]\n",
-            "inputSchema",
-        ),
     ] {
         let err = validate_single_tool(&pipeline(step)).unwrap_err();
         assert!(format!("{err:#}").contains(needle), "{step}: {err:#}");
     }
-
-    let role = "- kind: sampling\n  id: s\n  messages: [{ role: system, content: hi }]\n";
-    assert!(validate_single_tool(&pipeline(role)).is_err());
-    let choice = "- kind: sampling\n  id: s\n  messages: [{ role: user, content: hi }]\n  tool_choice: auto\n";
-    assert!(validate_single_tool(&pipeline(choice)).is_err());
 
     let array_input = "- name: t.arr\n  description: d\n  input_schema: { type: array }\n  backend: { kind: mock, response: {} }\n";
     let err = validate_single_tool(array_input).unwrap_err();
@@ -5043,6 +5021,51 @@ fn input_gathering_steps_are_checked_at_config_load() {
     let bad_theme = "- name: t.icon\n  description: d\n  icons: [{ src: \"https://x.example/i.png\", theme: blue }]\n  backend: { kind: mock, response: {} }\n";
     let err = validate_single_tool(bad_theme).unwrap_err();
     assert!(format!("{err:#}").contains("theme"), "{err:#}");
+}
+
+/// A step kind of an MCP feature the gateway does not serve is refused by
+/// name, with what to use instead, not as an unknown backend plugin.
+#[test]
+fn unsupported_step_kinds_are_refused_with_their_replacement() {
+    let pipeline = |step: &str| {
+        let step: String = step.lines().map(|l| format!("      {l}\n")).collect();
+        format!(
+            "- name: t.pipe\n  description: d\n  backend:\n    kind: pipeline\n    steps:\n{step}"
+        )
+    };
+    for (step, needles) in [
+        (
+            "- kind: log\n  id: l\n  data: hi\n",
+            ["step kind `log` is not supported", "`progress` step"],
+        ),
+        (
+            "- kind: roots_list\n  id: r\n",
+            ["step kind `roots_list` is not supported", "tool arguments"],
+        ),
+        (
+            "- kind: gather\n  id: g\n  inputs:\n    - kind: roots\n      correlation_token: r\n",
+            [
+                "gather input kind `roots` is not supported",
+                "tool arguments",
+            ],
+        ),
+        (
+            "- kind: sampling\n  id: s\n  messages: [{ role: user, content: hi }]\n",
+            ["step kind `sampling` is not supported", "LLM provider"],
+        ),
+        (
+            "- kind: gather\n  id: g\n  inputs:\n    - kind: sampling\n      correlation_token: s\n      messages: [{ role: user, content: hi }]\n",
+            [
+                "gather input kind `sampling` is not supported",
+                "LLM provider",
+            ],
+        ),
+    ] {
+        let err = format!("{:#}", validate_single_tool(&pipeline(step)).unwrap_err());
+        for needle in needles {
+            assert!(err.contains(needle), "{step}: {err}");
+        }
+    }
 }
 
 // ---- cloud: block (mcpg.cloud managed-fleet identity) ----

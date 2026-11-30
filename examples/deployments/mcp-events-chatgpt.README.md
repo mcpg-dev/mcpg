@@ -8,7 +8,7 @@ A short-lived single-node gateway for checking [MCP Events](https://mcpg.dev/doc
 - **Two event types:**
   - `test.heartbeat` fires every five minutes from the `cron` watch of `dev.mcpg.watch.cron`. Its `data` is `{scheduledAt, firedAt, catchUp}`. It needs no outside input, so it shows that deliveries arrive on their own.
   - `test.note` is posted by the operator on demand to `/webhooks/events/operator`, signed with the `standard_webhooks` profile and `TEST_NOTE_WEBHOOK_SECRET`. Its `data` is `{text}`. The secret is `whsec_` and the base64 of a key of 24 to 64 bytes, for example `whsec_$(openssl rand -base64 32)`. A key of another length fails the boot, and the error does not show the secret.
-- **A verified principal for ChatGPT.** The embedded authorization server is the identity source: it is the one option where the gateway itself answers every OAuth step a client takes. ChatGPT registers itself at `POST /oauth/register` (open registration; an `https` redirect URI must be on `chatgpt.com`), the user approves the consent page and signs in at Keycloak, and ChatGPT gets the gateway's own access token. `require_authentication: true` answers an anonymous request with `401` and the resource metadata, where ChatGPT starts.
+- **A verified principal for ChatGPT.** The embedded authorization server is the identity source: it is the one option where the gateway itself answers every OAuth step a client takes. ChatGPT identifies with its Client ID Metadata Document (`client_id_metadata_documents.allowed_hosts` admits its `client_id` URL on `chatgpt.com`, and its redirect URIs must be on the same host), the user approves the consent page and signs in at Keycloak, and ChatGPT gets the gateway's own access token. `require_authentication: true` answers an anonymous request with `401` and the resource metadata, where ChatGPT starts.
 - **A `verified` trust floor** on both event types, which is also the webhook default (`webhook.require_trust: verified`).
 - **Audit** of every delivery request (`events.audit.deliveries: every`) in the local audit file.
 
@@ -37,15 +37,16 @@ The route answers `202` once the note is in the type's inbox, and `401` for a ba
 ## What to change
 
 - **Hosts.** `events.acme.example` and `sso.acme.example` are placeholders. The issuer, `canonical_url`, `allowed_origins` and the resource must share one origin.
-- **TLS.** The template expects a proxy in front that ends TLS (`trust_proxy_ip: true`). The gateway takes the first `X-Forwarded-For` hop as the client IP of every per-IP budget, registration included, and the first `X-Forwarded-Host` as the host of the resource identifier. So the proxy must replace any `X-Forwarded-For` and `X-Forwarded-Host` that the client sends, and port 8787 must be reachable only through the proxy. Without such a proxy, add a `tls:` block and set `trust_proxy_ip: false`.
+- **TLS.** The template expects a proxy in front that ends TLS (`trust_proxy_ip: true`). The gateway takes the first `X-Forwarded-For` hop as the client IP of every per-IP budget, and the first `X-Forwarded-Host` as the host of the resource identifier. So the proxy must replace any `X-Forwarded-For` and `X-Forwarded-Host` that the client sends, and port 8787 must be reachable only through the proxy. Without such a proxy, add a `tls:` block and set `trust_proxy_ip: false`.
 - **The plugin.** The cron descriptor must declare `schedule.fired`. A build that declares no event types is refused at boot with "declares no event types … rebuild the plugin". The published channel that `protocol-1` names has no cron build with event types until a release includes MCP Events. Until then, a gateway built from source needs the cron cdylib from the same build, named by `source.path`.
 - **License.** Interactive sign-in is an Enterprise feature (`sso.interactive_login`). The template declares `license.non_production_use: true` for a test; replace it with a license token for anything else.
-- **Lifetime.** Remove the gateway, the Keycloak client and the test user after the test. Registered clients expire after one unused day (`client_ttl_secs: 86400`).
+- **The ChatGPT client.** `chatgpt.com` must be the host of the `client_id` URL ChatGPT sends to `/oauth/authorize`; an unknown `client_id` gets an error page that says so. A ChatGPT build that sends no metadata document URL cannot sign in here. Give it a `clients[]` entry with its `client_id` and redirect URI instead.
+- **Lifetime.** Remove the gateway, the Keycloak client and the test user after the test.
 
 ## Verifying
 
 - An anonymous `POST /mcp` answers `401` with `WWW-Authenticate: Bearer resource_metadata="…"`.
-- `/.well-known/oauth-authorization-server` lists a `registration_endpoint`.
+- `/.well-known/oauth-authorization-server` has `client_id_metadata_document_supported: true`.
 - With a token, `server/discover` on the `2026-07-28` wire advertises `capabilities.events` and `capabilities.extensions["io.modelcontextprotocol/events"]`, and `events/list` returns `test.heartbeat` and `test.note`.
 - `mcpg inspector events subscribe https://events.acme.example/mcp test.note --bearer <token> --callback-base https://<receiver>` prints each delivery and, at the end, the webhook checks: `events.webhook.signature`, `id-is-event-id`, `stable-retries`, `control-ids`, `id-has-no-dot` and `cursor`. `<receiver>` is a public `https` address that forwards to the inspector's `--listen` address.
 - The access token lasts 15 minutes (`interactive.access_token_ttl_secs`, default 900). A subscription's `refreshBefore` is clamped to the token's expiry, but never to less than 5 minutes (`webhook.ttl.min_ms`). ChatGPT must refresh its token and subscribe again before `refreshBefore`, or deliveries stop.

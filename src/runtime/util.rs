@@ -292,7 +292,6 @@ pub(crate) fn build_watch_resource_fetcher(
             arguments: Some(args_value.clone()),
             expr_ctx: request_context.to_expr_context(&profile, Some(&args_value)),
             progress_token: None,
-            request_log_level: None,
             client_capabilities: crate::protocol::ClientCapabilities::default(),
             cancellation_token: None,
             idempotency_hint: None,
@@ -356,10 +355,7 @@ pub(crate) fn synthetic_watch_request_context() -> RequestContext {
     )
 }
 
-/// The request progress token from a request's `_meta`: the reverse-DNS
-/// key `io.modelcontextprotocol/progressToken` (SEP-2575 puts every
-/// per-request hint under the spec namespace), else the bare
-/// `progressToken`.
+/// The request progress token from a request's `_meta.progressToken`.
 ///
 /// Returns the validated token (`String` or `Number`) or an error
 /// message when present but the wrong JSON type. Absent ⇒ `Ok(None)`.
@@ -367,37 +363,12 @@ pub(crate) fn extract_request_progress_token(
     meta: Option<&Value>,
 ) -> Result<Option<Value>, &'static str> {
     use crate::protocol::v_2026_07_28::wire::meta::META_KEY_PROGRESS_TOKEN;
-    let raw = meta.and_then(|m| {
-        m.get(META_KEY_PROGRESS_TOKEN)
-            .or_else(|| m.get("progressToken"))
-    });
+    let raw = meta.and_then(|m| m.get(META_KEY_PROGRESS_TOKEN));
     match raw {
         None => Ok(None),
         Some(Value::String(s)) if !s.is_empty() => Ok(Some(Value::String(s.clone()))),
         Some(Value::Number(n)) => Ok(Some(Value::Number(n.clone()))),
         Some(_) => Err("_meta.progressToken MUST be a non-empty string or a number"),
-    }
-}
-
-/// SEP-2575 per-request log-level floor: parse
-/// `_meta.io.modelcontextprotocol/logLevel` into the typed
-/// [`LogLevel`](crate::protocol::v_2026_07_28::wire::meta::LogLevel).
-///
-/// Returns `Ok(None)` when the key is absent, which the emission site
-/// reads as "suppress every `notifications/message` for this request"
-/// (the spec MUST). Returns `Err` when present but not a recognised
-/// level string — a malformed hint should surface as a `-32602`, not
-/// silently emit everything.
-pub(crate) fn extract_request_log_level(
-    meta: Option<&Value>,
-) -> Result<Option<crate::protocol::v_2026_07_28::wire::meta::LogLevel>, &'static str> {
-    use crate::protocol::v_2026_07_28::wire::meta::{LogLevel, META_KEY_LOG_LEVEL};
-    match meta.and_then(|m| m.get(META_KEY_LOG_LEVEL)) {
-        None => Ok(None),
-        Some(Value::String(s)) => LogLevel::parse_str(s).map(Some).ok_or(
-            "_meta.io.modelcontextprotocol/logLevel must be one of the eight RFC-5424 levels",
-        ),
-        Some(_) => Err("_meta.io.modelcontextprotocol/logLevel must be a string"),
     }
 }
 
@@ -576,12 +547,6 @@ pub(crate) fn input_requests_from_server_request(
 
     let input_request = match server_request.method.as_str() {
         "elicitation/create" => InputRequest::Elicitation {
-            params: server_request.params.clone(),
-        },
-        "sampling/createMessage" => InputRequest::Sampling {
-            params: server_request.params.clone(),
-        },
-        "roots/list" => InputRequest::Roots {
             params: server_request.params.clone(),
         },
         other => {

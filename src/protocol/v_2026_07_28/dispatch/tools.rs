@@ -156,7 +156,6 @@ pub(crate) async fn dispatch_tools_call(
         r.retrying(
             crate::runtime::pipeline_store::PipelineSurface::Tool,
             &params.name,
-            params.meta.as_ref(),
         )
     }) {
         // A retry is the original `tools/call` again, so its headers must
@@ -240,6 +239,9 @@ pub(crate) fn tool_descriptor(t: &crate::backends::ToolDescriptor) -> ToolDescri
             .annotations
             .as_ref()
             .map(|a| serde_json::to_value(a).expect("ToolAnnotations serialises infallibly")),
-        meta: t.meta.clone(),
+        meta: t.meta.clone().map(|mut meta| {
+            crate::protocol::shared::apps::normalize_tool_resource_uri(&mut meta);
+            meta
+        }),
     }
 }

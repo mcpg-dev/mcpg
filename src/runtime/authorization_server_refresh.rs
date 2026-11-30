@@ -4,8 +4,8 @@
 //! spent once, only by the client it was issued to, while its grant lives,
 //! was used within `idle_ttl_secs` and is younger than `absolute_ttl_secs`,
 //! and while the configuration still admits the grant's client, IdP and
-//! tenant; a grant no longer admitted is revoked, and so is one whose
-//! dynamic registration is gone ([`super::dcr`]). A spent token presented
+//! tenant; a grant no longer admitted is revoked, and so is one of a client
+//! kind this server does not accept. A spent token presented
 //! again revokes the grant, unless `reuse_grace_secs` lets a client that
 //! lost an answer receive the same successor once more. A `scope` and
 //! `authorization_details` (RFC 9396 §6) may only narrow the new access
@@ -39,14 +39,13 @@ use mcpg_plugin_host::credential_cache_cipher::EventCipher;
 use zeroize::Zeroizing;
 
 use super::clients::Client;
-use super::dcr::Presented;
 use super::dpop::ProvenKey;
 use super::grants::{ActiveGrant, GrantEvent, REFRESH_TOKEN_PREFIX, store_unavailable};
 use super::interactive::PROTOCOL_SCOPES;
 use super::rar::{AuthorizationDetails, DetailsSource};
 use super::state::{
-    GrantId, GrantRecord, GrantStatus, IdpSessionRecord, InteractiveState, RefreshUsedRecord,
-    RevocationReason, RevokedId, keys,
+    ClientKind, GrantId, GrantRecord, GrantStatus, IdpSessionRecord, InteractiveState,
+    RefreshUsedRecord, RevocationReason, RevokedId, keys,
 };
 use super::vault::SessionCheck;
 use super::{
@@ -258,22 +257,7 @@ impl AuthorizationServer {
         if let Some(login) = self.login_idp() {
             context.idp = Some(login.issuer().to_owned());
         }
-        let client = match self.authenticate(&form, basic_auth).await {
-            Ok(client) => client,
-            Err(error) => {
-                let Some(event) = self
-                    .end_removed_registration(
-                        form.client_id.as_deref(),
-                        Presented::RefreshToken(form.refresh_token.as_deref().unwrap_or_default()),
-                    )
-                    .await
-                else {
-                    return Err(error.into());
-                };
-                context.grant_events.push(event);
-                return Err(Stop::revoked(error));
-            }
-        };
+        let client = self.authenticate(&form, basic_auth).await?;
         context.client_id = Some(client.client_id.clone());
         if client.code_grant_refusal().is_some() || !client.refresh_allowed() {
             return Err(OAuthError::new(
@@ -435,8 +419,9 @@ impl AuthorizationServer {
         let refusal = match self.login_idp() {
             Some(login) if login.issuer() == grant.identity.idp => {
                 let idp = login.idp();
-                let client_admitted =
-                    self.knows_client(&grant.client_id) && idp_admits_client(idp, &grant.client_id);
+                let client_admitted = grant.client_kind != ClientKind::Unsupported
+                    && self.knows_client(&grant.client_id)
+                    && idp_admits_client(idp, &grant.client_id);
                 let tenant_admitted = idp
                     .required_tenant
                     .as_deref()

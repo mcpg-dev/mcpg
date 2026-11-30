@@ -84,9 +84,14 @@ Every request carries its client context in `params._meta`:
 |---|---|
 | `io.modelcontextprotocol/protocolVersion` | Required. `"2026-07-28"` |
 | `io.modelcontextprotocol/clientInfo` | Optional. `{ "name": …, "version": … }` |
-| `io.modelcontextprotocol/clientCapabilities` | Required. The client's capabilities (`elicitation`, `sampling`, `roots`, `extensions`) |
-| `io.modelcontextprotocol/logLevel` | Optional. The request's log floor; absent ⇒ no `notifications/message` for the request |
-| `io.modelcontextprotocol/progressToken` | Optional. Progress token for the request |
+| `io.modelcontextprotocol/clientCapabilities` | Required. The client's capabilities; the gateway reads `elicitation` and `extensions`, and ignores a `roots` or `sampling` declaration |
+| `io.modelcontextprotocol/logLevel` | Accepted and ignored: the gateway sends no `notifications/message` |
+| `progressToken` | Optional. Progress token for the request (unprefixed, as the spec defines it) |
+
+Any other key under a reserved prefix (one whose second label is
+`modelcontextprotocol` or `mcp`, such as `io.modelcontextprotocol/`) that the
+spec does not define is refused with `-32600`. The trace-context keys
+`traceparent`, `tracestate` and `baggage` are unprefixed.
 
 A request without a required key is refused with HTTP `400` and `-32602`.
 `gateway.server.enforce_request_meta: false` lifts the check on every method
@@ -276,8 +281,8 @@ The client gets the input and calls the tool again with the same `name` and
 The call resumes where it stopped. A `requestState` is bound to the caller who
 paused the call and is accepted once. `inputRequests` may carry several entries
 (the `gather` pipeline step); each `inputRequests` entry is an
-`elicitation/create`, `sampling/createMessage` or `roots/list` request, emitted
-only when the request's `clientCapabilities` support it.
+`elicitation/create` request, emitted only when the request's
+`clientCapabilities` support it.
 
 **Response** (task): a tool whose `execution.taskSupport` allows it, called by a
 client that declared the `io.modelcontextprotocol/tasks` extension, answers
@@ -345,8 +350,7 @@ it.
 
 ### Per-request stream (`tools/call`)
 
-A `tools/call` that emits `notifications/progress` or `notifications/message`
-for the request answers with `Content-Type: text/event-stream` when the client
+A `tools/call` that emits `notifications/progress` for the request answers with `Content-Type: text/event-stream` when the client
 accepts it: each notification as an SSE `message` event, in order, then the
 JSON-RPC response frame, then the stream closes. A call that emits nothing
 answers inline. SSE events carry no `id:`; a broken stream is not resumed, and

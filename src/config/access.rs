@@ -54,9 +54,8 @@ pub struct AccessConfig {
     /// With a `trusted_idps[].login` block it also signs users in
     /// interactively: an authorization endpoint (`authorization_code`
     /// with PKCE) that sends the user to that IdP, rotating refresh
-    /// tokens, and optional dynamic client registration (see
-    /// `interactive`). Without one there is no authorization endpoint, no
-    /// refresh token and no registration endpoint. Requires
+    /// tokens and the consent page (see `interactive`). Without one there
+    /// is no authorization endpoint and no refresh token. Requires
     /// `resource_metadata`, which is how clients discover this server.
     #[serde(default)]
     pub authorization_server: Option<AuthorizationServerConfig>,
@@ -257,9 +256,8 @@ pub struct AuthorizationServerConfig {
     #[serde(default)]
     pub client_id_metadata_documents: ClientIdMetadataDocumentsConfig,
     /// Refused token requests allowed per minute from one client IP
-    /// address at `POST /oauth/token`, which `POST /oauth/revoke` and
-    /// `POST /oauth/register` share. Every request takes from the budget
-    /// and a successful redemption gives it back, so only refused
+    /// address at `POST /oauth/token`, which `POST /oauth/revoke` shares.
+    /// Every request takes from the budget and a successful redemption gives it back, so only refused
     /// requests (a bad assertion or client credential, an unknown client)
     /// spend it; the budget refills continuously and a full minute's
     /// worth may arrive at once. While it is spent, requests from that
@@ -1279,35 +1277,19 @@ impl AuthorizationServerConfig {
         }
         let documents_admit_clients =
             self.client_id_metadata_documents_enabled() && !documents.allowed_hosts.is_empty();
-        let has_login = self.login_idp().is_some();
-        let registration_admits_clients = has_login
-            && self
-                .interactive_settings()
-                .dynamic_client_registration
-                .enabled;
-        if self.clients.is_empty() && !documents_admit_clients && !registration_admits_clients {
+        if self.clients.is_empty() && !documents_admit_clients {
             return Err(anyhow::anyhow!(
                 "{prefix}.clients must register at least one OAuth client, or \
                  {prefix}.client_id_metadata_documents.allowed_hosts must admit clients by their \
                  metadata document"
             ));
         }
+        let has_login = self.login_idp().is_some();
         let mut client_ids = std::collections::BTreeSet::new();
         for client in &self.clients {
             if client.client_id.trim().is_empty() {
                 return Err(anyhow::anyhow!(
                     "{prefix}.clients[].client_id must not be empty"
-                ));
-            }
-            if client
-                .client_id
-                .starts_with(super::interactive_login::DCR_CLIENT_ID_PREFIX)
-            {
-                return Err(anyhow::anyhow!(
-                    "{prefix}.clients[`{}`].client_id starts with `{}`, which names dynamically \
-                     registered clients; choose another client_id",
-                    client.client_id,
-                    super::interactive_login::DCR_CLIENT_ID_PREFIX
                 ));
             }
             if !client_ids.insert(client.client_id.as_str()) {

@@ -384,13 +384,14 @@ mcp:
         governance:
           minimum_trust: verified
 
-      # --- Pipeline with sampling (LLM request) ---
-      # This pipeline asks the client to run an LLM completion as part of a tool chain.
+      # --- Pipeline with an LLM call ---
+      # This pipeline calls an LLM provider through an LLM backend step
+      # (the `dev.mcpg.backend.llm.anthropic` plugin, see `plugins:` below).
 
       - name: content.summarize_and_translate
         title: Summarize and Translate
         description: >
-          Pipeline that fetches content, asks the client's LLM to summarize it,
+          Pipeline that fetches content, asks an LLM to summarize it,
           and returns the summary.
         backend:
           kind: pipeline
@@ -401,12 +402,13 @@ mcp:
               response:
                 title: "MCP Gateway Architecture"
                 body: "MCPG is a Model Context Protocol Gateway that sits between MCP clients and downstream systems..."
-            - kind: sampling
+            - kind: anthropic_chat
               id: summarize
-              messages:
-                - role: user
-                  content: "Summarize the following text in 2-3 sentences: {{ steps.fetch_content.body }}"
-              max_tokens: 256
+              input_transform: '{"body": steps.fetch_content.body}'
+              api_key: "${env.ANTHROPIC_API_KEY}"
+              model: claude-sonnet-4-5
+              prompt:
+                user: "Summarize the following text in 2-3 sentences: {{ input.body }}"
               timeout_ms: 30000
             - kind: transform
               id: build_result

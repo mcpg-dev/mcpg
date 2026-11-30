@@ -619,60 +619,6 @@ async fn a_code_redeems_with_the_nonce_the_token_endpoint_hands_out() {
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic registration
-// ---------------------------------------------------------------------------
-
-async fn register_with(
-    server: &AuthorizationServer,
-    extra: serde_json::Value,
-) -> crate::runtime::authorization_server::dcr::ClientRegistration {
-    let mut body = json!({
-        "redirect_uris": ["http://127.0.0.1/callback"],
-        "grant_types": ["authorization_code", "refresh_token"],
-    });
-    if let Some(extra) = extra.as_object() {
-        for (name, value) in extra {
-            body[name] = value.clone();
-        }
-    }
-    server
-        .register_client(body.to_string().as_bytes(), None, None)
-        .await
-}
-
-/// RFC 9449 §5.2 at registration: kept and echoed while DPoP is on, a
-/// boolean only; ignored while DPoP is off.
-#[tokio::test]
-async fn a_registration_may_ask_for_bound_tokens_while_dpop_is_on() {
-    let idp = Idp::start().await;
-    let open = |config: &mut AuthorizationServerConfig| {
-        interactive(config).dynamic_client_registration = serde_json::from_value(json!({
-            "enabled": true,
-            "allow_open": true,
-        }))
-        .expect("registration settings parse");
-    };
-    let on = dpop_server(&idp, open);
-    let registration = register_with(&on, json!({ "dpop_bound_access_tokens": true })).await;
-    let registered = registration.result.as_ref().expect("registered");
-    assert!(registered.record.dpop_bound_access_tokens);
-    assert_eq!(registered.body()["dpop_bound_access_tokens"], true);
-    let registration = register_with(&on, json!({ "dpop_bound_access_tokens": "yes" })).await;
-    assert!(matches!(
-        registration.result,
-        Err(crate::runtime::authorization_server::dcr::RegistrationError::InvalidClientMetadata(_))
-    ));
-
-    let mut config = config(&idp);
-    open(&mut config);
-    let off = server_with(&config);
-    let registration = register_with(&off, json!({ "dpop_bound_access_tokens": "yes" })).await;
-    let registered = registration.result.as_ref().expect("registered");
-    assert!(!registered.record.dpop_bound_access_tokens);
-    assert!(registered.body().get("dpop_bound_access_tokens").is_none());
-}
-
-// ---------------------------------------------------------------------------
 // Records without a key binding
 // ---------------------------------------------------------------------------
 
@@ -680,7 +626,7 @@ async fn a_registration_may_ask_for_bound_tokens_while_dpop_is_on() {
 /// token without a generation as one of generation 0.
 #[test]
 fn records_without_a_binding_read_as_unbound() {
-    use crate::runtime::authorization_server::state::{CodeRecord, DcrClientRecord};
+    use crate::runtime::authorization_server::state::CodeRecord;
     let gid = "0123456789abcdef0123456789abcdef";
     let grant: GrantRecord = serde_json::from_value(json!({
         "status": "active",
@@ -713,12 +659,4 @@ fn records_without_a_binding_read_as_unbound() {
     }))
     .expect("an older code record reads");
     assert_eq!(code.dpop_jkt, None);
-    let registration: DcrClientRecord = serde_json::from_value(json!({
-        "client_id": "mcpgdcr_ABC",
-        "client_id_issued_at": 1,
-        "redirect_uris": ["http://127.0.0.1/cb"],
-        "grant_types": ["authorization_code"],
-    }))
-    .expect("an older registration reads");
-    assert!(!registration.dpop_bound_access_tokens);
 }

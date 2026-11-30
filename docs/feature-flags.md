@@ -79,8 +79,7 @@ without an originating client `request_id`) upgrade from a warn +
 metric counter to a process panic.
 
 SEP-2260 is the MCP spec rule that every server-initiated
-request — pipeline elicitation prompt, sampling request, roots
-list — must carry the originating client's request id so clients
+request — such as a pipeline elicitation prompt — must carry the originating client's request id so clients
 can correlate the response back to the call that triggered it.
 A violation indicates a routing bug in MCPG; in production we
 prefer the metric path so a single misrouted pipeline doesn't
@@ -88,7 +87,7 @@ take the gateway down. In CI / dev where the violation indicates
 a code defect, panicking gives loud immediate feedback.
 
 **Set this to `true`** in CI gateways that exercise pipeline
-suspension (elicitation / sampling / roots-list) or in dev
+suspension (elicitation / gather) or in dev
 environments where you'd rather crash than suspect a downstream
 correlation bug. Keep it `false` in production.
 

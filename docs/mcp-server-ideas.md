@@ -163,8 +163,8 @@ Legend:
 - **Upstream**: Grafana REST + Loki + Mimir APIs.
 - **Bindings**: ~14. dashboard list/get, folder CRUD, Loki
   LogQL query, Mimir PromQL query, alert-rule CRUD. Includes
-  pipelines that embed `sampling/createMessage` to let the
-  model summarize log slices.
+  pipelines that call an LLM backend step to summarize log
+  slices.
 - **Complexity**: L.
 
 ### 15. Datadog (metrics + logs + monitors + incidents)

@@ -176,7 +176,7 @@ impl GatewayRuntime {
             };
             let answers = std::collections::BTreeMap::from([(token.to_owned(), answer)]);
             return self
-                .resume_gather(request_context, reply_id, pipeline_state, answers, retry)
+                .resume_gather(request_context, reply_id, pipeline_state, answers)
                 .await;
         }
         if pipeline_state.pending_server_request_id.as_deref() != Some(token) {
@@ -222,8 +222,7 @@ impl GatewayRuntime {
         // arm enforces the tool's outputSchema on the result.
         let pipeline_tool_name = pipeline_state.tool_name.clone();
         let origin = PipelineOrigin::of(&pipeline_state);
-        let (pipeline_retry, _cancel_cleanup) =
-            self.pipeline_retry(request_context, &reply_id, &retry);
+        let (pipeline_retry, _cancel_cleanup) = self.pipeline_retry(request_context, &reply_id);
         let outcome = self.execution_dispatcher.resume_pipeline(
             pipeline_state,
             step_result,
@@ -272,7 +271,7 @@ impl GatewayRuntime {
         if let Some(refused) = reject_mismatched_retry(&pipeline_state, &retry, &reply_id) {
             return refused;
         }
-        self.resume_gather(request_context, reply_id, pipeline_state, responses, retry)
+        self.resume_gather(request_context, reply_id, pipeline_state, responses)
             .await
     }
 
@@ -284,7 +283,6 @@ impl GatewayRuntime {
         &self,
         request_context: &RequestContext,
         reply_id: &Value,
-        retry: &ResumeRetry<'_>,
     ) -> (execution::PipelineRetry, super::util::CancellationCleanup) {
         let cancel_key = Self::request_cancellation_key(
             request_context.session_id.as_deref(),
@@ -303,7 +301,6 @@ impl GatewayRuntime {
                 request_id: request_context.request_id.clone(),
                 trace_context: request_context.trace_context.clone(),
                 client_capabilities: self.client_capabilities_for_context(request_context),
-                request_log_level: retry.request_log_level,
                 cancellation_token: Some(token),
             },
             cleanup,
@@ -370,7 +367,6 @@ impl GatewayRuntime {
         reply_id: Value,
         pipeline_state: pipeline_store::PipelineExecutionState,
         responses: std::collections::BTreeMap<String, Value>,
-        retry: ResumeRetry<'_>,
     ) -> ProtocolHttpResponse {
         let pipeline_id_owned = pipeline_state.pipeline_id.clone();
         let pipeline_id = pipeline_id_owned.as_str();
@@ -435,8 +431,7 @@ impl GatewayRuntime {
             duration_ms: 0,
         };
         let origin = PipelineOrigin::of(&pipeline_state);
-        let (pipeline_retry, _cancel_cleanup) =
-            self.pipeline_retry(request_context, &reply_id, &retry);
+        let (pipeline_retry, _cancel_cleanup) = self.pipeline_retry(request_context, &reply_id);
         let outcome = self.execution_dispatcher.resume_pipeline(
             pipeline_state,
             step_result,
@@ -654,8 +649,7 @@ impl GatewayRuntime {
     }
 
     /// Translate a suspension (a `ServerJsonRpcRequest` minted by the
-    /// pipeline engine for one of `elicitation/create`,
-    /// `sampling/createMessage`, `roots/list`) into the MRTR
+    /// pipeline engine for `elicitation/create`) into the MRTR
     /// `InputRequiredResult` inline body.
     ///
     /// The `requestState` field is the codec-encoded `pipeline_id`
@@ -729,12 +723,6 @@ impl GatewayRuntime {
                 "elicitation/create" => InputRequest::Elicitation {
                     params: server_request.params,
                 },
-                "sampling/createMessage" => InputRequest::Sampling {
-                    params: server_request.params,
-                },
-                "roots/list" => InputRequest::Roots {
-                    params: server_request.params,
-                },
                 other => {
                     tracing::error!(
                         request_id = ctx.request_id.as_str(),
@@ -787,15 +775,15 @@ impl GatewayRuntime {
     }
 
     /// Try to dispatch `prompts/get` against a binding whose
-    /// pipeline contains suspending steps (`elicitation` / `sampling` /
-    /// `roots_list` / `gather`). Mirrors the `tools/call` suspending arm:
+    /// pipeline contains suspending steps (`elicitation` / `gather`).
+    /// Mirrors the `tools/call` suspending arm:
     /// a suspension answers with an inline `InputRequiredResult`; a
     /// completed pipeline is projected onto the `PromptGetResult` surface
     /// with the strict codec.
     ///
     /// Returns `None` when the route doesn't reference a suspending
     /// pipeline — the caller falls through to the fast `prompt_get_result`
-    /// path (a binding without elicitation/sampling/roots) so we don't
+    /// path (a binding without elicitation) so we don't
     /// pay the suspending-path overhead on every non-MRTR prompt.
     pub(crate) async fn try_dispatch_prompt_with_suspension(
         &self,
@@ -829,7 +817,6 @@ impl GatewayRuntime {
             arguments: params.arguments.clone(),
             expr_ctx: request_context.to_expr_context(profile, params.arguments.as_ref()),
             progress_token: None,
-            request_log_level: extract_request_log_level(params.meta.as_ref()).unwrap_or(None),
             client_capabilities: self.client_capabilities_for_context(request_context),
             cancellation_token: None,
             idempotency_hint: None,
@@ -894,8 +881,6 @@ pub(crate) struct ResumeRetry<'a> {
     /// request that suspended. `None` for `tasks/update`, which names a
     /// task rather than repeating a request.
     pub retry_of: Option<(pipeline_store::PipelineSurface, &'a str)>,
-    /// The retry's `_meta` log level (SEP-2575).
-    pub request_log_level: Option<crate::protocol::v_2026_07_28::wire::meta::LogLevel>,
 }
 
 /// The `-32602` answer to a retry whose method or name is not the request

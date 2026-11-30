@@ -1506,7 +1506,6 @@ impl AuthorizationServer {
             ));
         }
         let rememberable = matches!(client.consent, ConsentRule::Ask { rememberable: true })
-            && client.kind != ClientKind::Dcr
             && self.interactive.consent.remember_days > 0
             && authorization_details.is_empty();
         Ok(Validated {
@@ -2606,7 +2605,7 @@ impl AuthorizationServer {
             ));
         }
         if let Some(ref client) = transaction.client {
-            if !self.knows_client(&client.client_id) {
+            if client.kind == ClientKind::Unsupported || !self.knows_client(&client.client_id) {
                 return Err((
                     BrowserResponse::page(ErrorPage::client_removed()),
                     CallbackReason::ClientRemoved,
@@ -2842,7 +2841,6 @@ impl AuthorizationServer {
                 );
             }
         }
-        self.renew_registration(&client.client_id).await;
         let mut params = vec![("code", code.as_str())];
         if let Some(ref client_state) = transaction.client_state {
             params.push(("state", client_state.as_str()));

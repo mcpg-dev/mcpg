@@ -42,7 +42,6 @@ use std::time::Duration;
 use zeroize::Zeroizing;
 
 use super::clients::Client;
-use super::dcr::Presented;
 use super::dpop::ProvenKey;
 use super::interactive::AUTHORIZATION_CODE_PREFIX;
 use super::rar::{AuthorizationDetails, DetailsSource};
@@ -248,21 +247,7 @@ impl AuthorizationServer {
         if let Some(login) = self.login_idp() {
             context.idp = Some(login.issuer().to_owned());
         }
-        let client = match self.authenticate(&form, basic_auth).await {
-            Ok(client) => client,
-            Err(error) => {
-                if let Some(event) = self
-                    .end_removed_registration(
-                        form.client_id.as_deref(),
-                        Presented::Code(form.code.as_deref().unwrap_or_default()),
-                    )
-                    .await
-                {
-                    context.grant_events.push(event);
-                }
-                return Err(error);
-            }
-        };
+        let client = self.authenticate(&form, basic_auth).await?;
         context.client_id = Some(client.client_id.clone());
         if let Some(refusal) = client.code_grant_refusal() {
             let reason = match refusal {
@@ -395,6 +380,7 @@ impl AuthorizationServer {
             Some(grant)
                 if grant.status == GrantStatus::Pending
                     && grant.client_id == record.client_id
+                    && grant.client_kind == client.kind()
                     && grant.issuer == self.issuer =>
             {
                 grant

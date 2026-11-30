@@ -128,7 +128,7 @@ governance:
         revocation_check_interval_secs: 10
         consent:
           # https redirect URIs of registered and metadata-document clients
-          # only; loopback and dynamically registered clients ask each time.
+          # only; loopback redirect URIs ask each time.
           remember_days: 30
           service_name: "Acme MCP Gateway"
           scope_descriptions:
@@ -146,8 +146,6 @@ governance:
           # A user who reaches the gateway with an ID-JAG signs in once at
           # /oauth/connect so the vendor federation can act for them.
           connect_page: true
-        dynamic_client_registration:
-          enabled: false
 
 plugins:
   # The coordinator `cluster.kind: nats` selects: without this entry the

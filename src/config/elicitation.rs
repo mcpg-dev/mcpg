@@ -1,6 +1,5 @@
 //! Checks of the pipeline steps that ask the client for input: the
-//! elicitation `requestedSchema`, the per-mode required fields, and the
-//! sampling tool list.
+//! elicitation `requestedSchema` and the per-mode required fields.
 //!
 //! An elicitation form schema is the restricted JSON Schema of MCP
 //! 2026-07-28 (`ElicitRequestFormParams.requestedSchema`): a flat object
@@ -292,8 +291,7 @@ fn is_http_url(url: &str) -> bool {
 
 /// Config-load checks of a pipeline's input-gathering steps: a form-mode
 /// elicitation has a valid `requested_schema`, a URL-mode one an http(s)
-/// `url`, a gather elicitation input a valid `requested_schema`, and every
-/// sampling tool is an MCP `Tool`.
+/// `url`, and a gather elicitation input a valid `requested_schema`.
 pub(crate) fn validate_pipeline_steps(
     steps: &[PipelineStepConfig],
     path: &str,
@@ -322,28 +320,19 @@ pub(crate) fn validate_pipeline_steps(
                     None => anyhow::bail!("{step_path}: a URL-mode elicitation needs `url`"),
                 },
             },
-            PipelineStepConfig::Sampling(s) => {
-                for (t, tool) in s.tools.iter().flatten().enumerate() {
-                    if let Some(problem) = crate::protocol::sampling_tool_problem(tool) {
-                        anyhow::bail!("{step_path}.tools[{t}]: {problem}");
-                    }
-                }
-            }
             PipelineStepConfig::Gather(g) => {
                 for (n, input) in g.inputs.iter().enumerate() {
-                    if let GatherInputConfig::Elicitation {
+                    let GatherInputConfig::Elicitation {
                         requested_schema, ..
-                    } = input
-                    {
-                        let Some(schema) = requested_schema else {
-                            anyhow::bail!(
-                                "{step_path}.inputs[{n}]: a gather elicitation is a form and \
-                                 needs `requested_schema`"
-                            );
-                        };
-                        validate_requested_schema(Some(schema))
-                            .map_err(|r| anyhow::anyhow!("{step_path}.inputs[{n}]: {r}"))?;
-                    }
+                    } = input;
+                    let Some(schema) = requested_schema else {
+                        anyhow::bail!(
+                            "{step_path}.inputs[{n}]: a gather elicitation is a form and \
+                             needs `requested_schema`"
+                        );
+                    };
+                    validate_requested_schema(Some(schema))
+                        .map_err(|r| anyhow::anyhow!("{step_path}.inputs[{n}]: {r}"))?;
                 }
             }
             _ => {}

@@ -1,7 +1,6 @@
 //! The sign-in pages through the router: 404 without a login IdP, host
 //! pinning, the per-address budget, the header set, escaping, cookies,
-//! the origin and CSRF checks of the consent form, and other methods. Also
-//! dynamic client registration, whose clients the consent page marks.
+//! the origin and CSRF checks of the consent form, and other methods.
 
 use std::sync::Arc;
 
@@ -1385,70 +1384,34 @@ fn the_first_cookie_of_each_name_counts() {
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic client registration
+// Client registration
 // ---------------------------------------------------------------------------
-
-/// An initial access token the operator lists; plainly a test value.
-const REGISTRATION_TOKEN: &str = "test-initial-access-token-test-initial-access-token";
-
-/// Registration behind an initial access token, one per address and hour,
-/// for loopback redirect URIs and `www.cursor.com`.
-fn registering() -> Router {
-    gateway(Some(authorization_server(
-        ISSUER,
-        serde_json::json!({
-            "interactive": {
-                "dynamic_client_registration": {
-                    "enabled": true,
-                    "initial_access_tokens": [REGISTRATION_TOKEN],
-                    "allowed_redirect_hosts": ["www.cursor.com"],
-                    "registrations_per_hour_per_ip": 1,
-                },
-            },
-        }),
-    )))
-}
-
-/// `POST /oauth/register` of `body` from the client address `ip`.
-async fn register(
-    app: &Router,
-    body: &str,
-    content_type: &str,
-    token: Option<&str>,
-    ip: &str,
-) -> axum::response::Response {
-    let mut request = Request::builder()
-        .method("POST")
-        .uri("/oauth/register")
-        .header(header::HOST, "gw.test")
-        .header(header::CONTENT_TYPE, content_type)
-        .header("x-forwarded-for", ip);
-    if let Some(token) = token {
-        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
-    }
-    app.clone()
-        .oneshot(request.body(Body::from(body.to_owned())).expect("request"))
-        .await
-        .expect("response")
-}
 
 async fn body_json(response: axum::response::Response) -> serde_json::Value {
     serde_json::from_str(&body_text(response).await).expect("JSON body")
 }
 
-#[track_caller]
-fn assert_uncacheable(response: &axum::response::Response) {
-    assert_eq!(header_value(response, "cache-control"), Some("no-store"));
-    assert_eq!(header_value(response, "pragma"), Some("no-cache"));
-    assert!(header_value(response, "x-mcpg-request-id").is_some());
-}
-
+/// No registration endpoint is served or advertised: clients are
+/// registered in `clients[]` or identify with a metadata document.
 #[tokio::test]
-async fn registration_answers_404_while_it_is_off() {
+async fn no_client_registration_endpoint_is_served() {
     let app = signing_in();
-    let body = r#"{"redirect_uris":["http://127.0.0.1/cb"]}"#;
-    let response = register(&app, body, "application/json", None, "192.0.2.10").await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let request = Request::builder()
+        .method("POST")
+        .uri("/oauth/register")
+        .header(header::HOST, "gw.test")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"redirect_uris":["http://127.0.0.1/cb"]}"#))
+        .expect("request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    assert!(
+        matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ),
+        "{}",
+        response.status()
+    );
     let metadata =
         body_json(send(&app, get("/.well-known/oauth-authorization-server")).await).await;
     assert!(
@@ -1457,167 +1420,9 @@ async fn registration_answers_404_while_it_is_off() {
     );
 }
 
-#[tokio::test]
-async fn a_registered_client_is_created_and_marked_on_the_consent_page() {
-    let app = registering();
-    let metadata =
-        body_json(send(&app, get("/.well-known/oauth-authorization-server")).await).await;
-    assert_eq!(
-        metadata["registration_endpoint"],
-        "https://gw.test/oauth/register"
-    );
-
-    let response = register(
-        &app,
-        r#"{"redirect_uris":["http://127.0.0.1/callback"],"client_name":"Cursor",
-            "grant_types":["authorization_code","refresh_token"],
-            "logo_uri":"https://evil.example/logo.png"}"#,
-        "application/json; charset=utf-8",
-        Some(REGISTRATION_TOKEN),
-        "192.0.2.11",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
-    assert_uncacheable(&response);
-    let registered = body_json(response).await;
-    let client_id = registered["client_id"].as_str().expect("client_id");
-    assert!(client_id.starts_with("mcpgdcr_"), "{registered}");
-    assert_eq!(registered["token_endpoint_auth_method"], "none");
-    assert!(registered.get("client_secret").is_none());
-    assert!(registered.get("logo_uri").is_none());
-
-    let page = send(
-        &app,
-        get(&authorize_path(
-            client_id,
-            "http://127.0.0.1:61234/callback",
-            &[],
-        )),
-    )
-    .await;
-    assert_eq!(page.status(), StatusCode::OK);
-    assert_page(&page);
-    let html = body_text(page).await;
-    assert!(html.contains("<strong>Cursor</strong>"), "{html}");
-    assert!(html.contains("unverified"), "{html}");
-    assert!(
-        html.contains("registered itself with this gateway"),
-        "{html}"
-    );
-    assert!(!html.contains("evil.example"), "{html}");
-}
-
-#[tokio::test]
-async fn registration_errors_carry_their_status_and_headers() {
-    let app = registering();
-    let body = r#"{"redirect_uris":["http://127.0.0.1/callback"]}"#;
-
-    let response = register(&app, body, "application/json", None, "192.0.2.12").await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        header_value(&response, "www-authenticate"),
-        Some("Bearer"),
-        "no error code for a request without a token (RFC 6750 §3.1)"
-    );
-    assert_uncacheable(&response);
-    assert_eq!(body_json(response).await["error"], "invalid_token");
-
-    let response = register(
-        &app,
-        body,
-        "application/json",
-        Some("not-a-listed-initial-access-token"),
-        "192.0.2.12",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(
-        header_value(&response, "www-authenticate"),
-        Some("Bearer error=\"invalid_token\"")
-    );
-
-    let response = register(
-        &app,
-        body,
-        "application/x-www-form-urlencoded",
-        Some(REGISTRATION_TOKEN),
-        "192.0.2.12",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body_json(response).await["error"],
-        "invalid_client_metadata"
-    );
-
-    let oversized = format!(
-        r#"{{"redirect_uris":["http://127.0.0.1/callback"],"client_name":"{}"}}"#,
-        "x".repeat(9 * 1024)
-    );
-    let response = register(
-        &app,
-        &oversized,
-        "application/json",
-        Some(REGISTRATION_TOKEN),
-        "192.0.2.12",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body_json(response).await["error"],
-        "invalid_client_metadata"
-    );
-
-    let response = register(
-        &app,
-        r#"{"redirect_uris":["https://evil.example/callback"]}"#,
-        "application/json",
-        Some(REGISTRATION_TOKEN),
-        "192.0.2.12",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let error = body_json(response).await;
-    assert_eq!(error["error"], "invalid_redirect_uri");
-    assert!(
-        error["error_description"]
-            .as_str()
-            .is_some_and(|text| text.contains("allowed_redirect_hosts")),
-        "{error}"
-    );
-
-    let response = register(
-        &app,
-        body,
-        "application/json",
-        Some(REGISTRATION_TOKEN),
-        "192.0.2.12",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let response = register(
-        &app,
-        body,
-        "application/json",
-        Some(REGISTRATION_TOKEN),
-        "192.0.2.12",
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    let retry_after: u64 = header_value(&response, "retry-after")
-        .and_then(|value| value.parse().ok())
-        .expect("Retry-After");
-    assert!((1..=3600).contains(&retry_after), "{retry_after}");
-    assert_uncacheable(&response);
-    assert_eq!(
-        body_json(response).await["error"],
-        "temporarily_unavailable"
-    );
-}
-
 /// While the licence holds a surface of the embedded authorization server,
 /// every endpoint of the server answers `503 temporarily_unavailable`:
-/// metadata, sign-in, consent, token, keys, registration and revocation.
+/// metadata, sign-in, consent, token, keys and revocation.
 /// The resource's own metadata keeps answering, and the same server with no
 /// hold serves.
 #[tokio::test]
@@ -1626,8 +1431,7 @@ async fn a_held_authorization_server_surface_stops_every_oauth_endpoint() {
         Delivery, GateInputs, Origin, evaluate, licensed_config_surfaces, surface_key,
     };
     use crate::runtime::authorization_server::{
-        JWKS_PATH, TOKEN_PATH, dcr::REGISTRATION_PATH, interactive::CONSENT_PATH,
-        revocation::REVOCATION_PATH,
+        JWKS_PATH, TOKEN_PATH, interactive::CONSENT_PATH, revocation::REVOCATION_PATH,
     };
 
     let held = router(
@@ -1671,7 +1475,6 @@ async fn a_held_authorization_server_surface_stops_every_oauth_endpoint() {
         ("consent", post(CONSENT_PATH)),
         ("token", post(TOKEN_PATH)),
         ("keys", get(JWKS_PATH)),
-        ("registration", post(REGISTRATION_PATH)),
         ("revocation", post(REVOCATION_PATH)),
     ] {
         let response = send(&held, request).await;

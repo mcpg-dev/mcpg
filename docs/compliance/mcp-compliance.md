@@ -33,9 +33,6 @@ regression test, a conformance scenario, or a file-citable
 implementation site, and the suites below must stay green to keep
 it.
 
-`sampling/createMessage.maxTokens` serialisation is covered by a
-regression test in `libs/mcp-wire/src/shared/server_requests.rs`.
-
 ## What the claim does *not* mean
 
 - **Client-scoped requirements.** Some SEPs (e.g. SEP-1034
@@ -69,13 +66,12 @@ by hardening area:
   cancellation, log redactor, media-range Accept parsing.
 - **Protocol correctness** — one version check before dispatch,
   `Mcp-Method` / `Mcp-Name` cross-checks, deterministic list
-  ordering, POST body cap, cursor HMAC binding, typed
-  `includeContext`, `statusMessage` propagation, completion rate
-  limit.
+  ordering, POST body cap, cursor HMAC binding, `statusMessage`
+  propagation, completion rate limit.
 - **Trace context** — SEP-414 trace context in `_meta`.
 - **Wire-rule strictness** — `id` validation, `progressToken`
   typing, `_meta` reserved-prefix policing, RFC 3986 URI
-  normalization, SamplingMessage invariant, Redis preflight, JWKS
+  normalization, Redis preflight, JWKS
   circuit breaker, passthrough guard, insecure-bind warning.
 - **Adversarial hardening** — scheme allow-list, monotonic
   progress, per-principal session-row cap, schema composition

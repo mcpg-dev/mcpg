@@ -122,14 +122,6 @@ impl GatewayRuntime {
                         return protocol_http_error(400, Some(request_id), -32602, message, None);
                     }
                 };
-                // SEP-2575 per-request log-level floor; absent, the
-                // request's pipeline sends no `notifications/message`.
-                let request_log_level = match extract_request_log_level(params.meta.as_ref()) {
-                    Ok(level) => level,
-                    Err(message) => {
-                        return protocol_http_error(400, Some(request_id), -32602, message, None);
-                    }
-                };
                 // SEP-2133 `dev.mcpg/idempotency` — peel
                 // the caller-supplied idempotency key
                 // out of `_meta` and validate format
@@ -1207,7 +1199,6 @@ impl GatewayRuntime {
                     arguments: params.arguments.take(),
                     expr_ctx,
                     progress_token,
-                    request_log_level,
                     client_capabilities,
                     cancellation_token: Some(cancel_token),
                     idempotency_hint,

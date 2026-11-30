@@ -1,16 +1,10 @@
 //! `server/discover`: the server's identity, supported versions and
 //! capabilities.
 
-use serde_json::{Value, json};
-
-use crate::protocol::shared::deprecation::{
-    DEPRECATIONS_META_KEY, FEATURE_DYNAMIC_CLIENT_REGISTRATION, FEATURE_LOGGING, FEATURE_ROOTS,
-    FEATURE_SAMPLING,
-};
 use crate::protocol::v_2026_07_28::extensions::events::wire::EXTENSION_ID as EVENTS_EXTENSION_ID;
 use crate::protocol::v_2026_07_28::wire::lifecycle::{
     CacheCapability, CompletionCapability, DiscoverResult, EventsCapability, ImplementationInfo,
-    LoggingCapability, PromptsCapability, ResourcesCapability, ServerCapabilities, ToolsCapability,
+    PromptsCapability, ResourcesCapability, ServerCapabilities, ToolsCapability,
 };
 use crate::protocol::v_2026_07_28::wire::tools::CacheScope;
 use crate::runtime::shared_services::SharedServices;
@@ -19,24 +13,6 @@ use crate::runtime::{GatewayRuntime, TransportKind};
 /// `server/discover`'s `instructions` when `mcp.instructions` is unset.
 const DEFAULT_INSTRUCTIONS: &str = "MCPG is speaking 2026-07-28. Capabilities reflect the \
      operator's configured bindings; absence of a capability means no backend is wired for it.";
-
-/// Whether a configured tool is a pipeline with a `log` step: the only
-/// source of `notifications/message`.
-fn emits_log_messages(tools: &[crate::config::BackendConfig]) -> bool {
-    tools.iter().any(|tool| {
-        tool.backend.kind == "pipeline"
-            && tool
-                .backend
-                .spec
-                .get("steps")
-                .and_then(Value::as_array)
-                .is_some_and(|steps| {
-                    steps
-                        .iter()
-                        .any(|step| step.get("kind").and_then(Value::as_str) == Some("log"))
-                })
-    })
-}
 
 pub(crate) fn build_discover_result(
     services: &SharedServices,
@@ -65,7 +41,6 @@ pub(crate) fn build_discover_result(
         || !caps.resource_templates.is_empty()
         || runtime.has_live_resources();
     let has_completions = caps.has_completions() || runtime.has_live_completions();
-    let has_logging = emits_log_messages(&caps.tools);
 
     // SEP-2133 extensions map. Each entry is keyed by the
     // extension's reverse-DNS namespace; the value is a free-form
@@ -188,7 +163,6 @@ pub(crate) fn build_discover_result(
             // wire key) only when the operator wired an
             // argument-completion source.
             completions: has_completions.then_some(CompletionCapability {}),
-            logging: has_logging.then_some(LoggingCapability {}),
             events: events_capability,
             extensions: if extensions.is_empty() {
                 None
@@ -208,50 +182,8 @@ pub(crate) fn build_discover_result(
         // the result is publicly cacheable.
         ttl_ms: crate::protocol::shared::caching::DEFAULT_LIST_TTL_MS,
         cache_scope: CacheScope::Public,
-        // SEP-2596 feature-lifecycle advisory: surface the deprecation
-        // status of Roots/Sampling/Logging and Dynamic Client
-        // Registration under the vendor-namespaced `_meta` key so a
-        // client can steer migration before the removal window closes.
-        meta: Some(discover_meta_advisory()),
+        meta: None,
     }
-}
-
-/// Build the SEP-2596 deprecation advisory value for the
-/// `server/discover` result `_meta`. Each entry names the feature, its
-/// lifecycle state, the deprecating SEP, and the migration pointer the
-/// spec prose carries.
-pub(crate) fn discover_meta_advisory() -> Value {
-    json!({
-        DEPRECATIONS_META_KEY: {
-            "policy": "SEP-2596",
-            "features": [
-                {
-                    "feature": FEATURE_ROOTS,
-                    "state": "deprecated",
-                    "sep": "SEP-2577",
-                    "since": "2026-07-28",
-                },
-                {
-                    "feature": FEATURE_SAMPLING,
-                    "state": "deprecated",
-                    "sep": "SEP-2577",
-                    "since": "2026-07-28",
-                },
-                {
-                    "feature": FEATURE_LOGGING,
-                    "state": "deprecated",
-                    "sep": "SEP-2577",
-                    "since": "2026-07-28",
-                },
-                {
-                    "feature": FEATURE_DYNAMIC_CLIENT_REGISTRATION,
-                    "state": "deprecated",
-                    "since": "2026-07-28",
-                    "replacement": "client_id_metadata_documents",
-                },
-            ],
-        }
-    })
 }
 
 #[cfg(test)]
@@ -266,6 +198,7 @@ mod events_advertisement_tests {
         UnsubscribeEventsResult,
     };
     use crate::runtime::RequestContext;
+    use serde_json::{Value, json};
     use std::sync::Arc;
 
     struct NoCore;
@@ -390,36 +323,5 @@ mod events_advertisement_tests {
         let caps = capabilities(&services(true, both(), true), TransportKind::Stdio);
         assert!(caps.get("events").is_none());
         assert!(caps.get("extensions").is_none());
-    }
-}
-
-#[cfg(test)]
-mod advisory_tests {
-    use super::*;
-
-    #[test]
-    fn advisory_carries_every_deprecated_feature() {
-        let v = discover_meta_advisory();
-        let features = v[DEPRECATIONS_META_KEY]["features"].as_array().unwrap();
-        let names: Vec<&str> = features
-            .iter()
-            .map(|f| f["feature"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            [
-                FEATURE_ROOTS,
-                FEATURE_SAMPLING,
-                FEATURE_LOGGING,
-                FEATURE_DYNAMIC_CLIENT_REGISTRATION,
-            ]
-        );
-        for f in features {
-            assert_eq!(f["state"], "deprecated");
-            assert_eq!(f["since"], "2026-07-28");
-        }
-        let dcr = &features[3];
-        assert!(dcr.get("sep").is_none());
-        assert_eq!(dcr["replacement"], "client_id_metadata_documents");
     }
 }

@@ -2,7 +2,7 @@
 //! to command, HTTP, gRPC, NATS, and Kafka adapters.
 //!
 //! Manages pipeline step execution including suspension/resumption
-//! for elicitation and sampling server requests.
+//! for elicitation server requests.
 
 use std::sync::Arc;
 use std::{
@@ -20,10 +20,7 @@ use tracing::{info, warn};
 use super::pipeline_store::{
     PendingServerRequest, PipelineExecutionState, PipelineStore, StepResult,
 };
-use crate::protocol::{
-    ElicitationCreateParams, JSONRPC_VERSION, SamplingCreateMessageParams, SamplingMessage,
-    SamplingMessageContent, ServerJsonRpcRequest,
-};
+use crate::protocol::{ElicitationCreateParams, JSONRPC_VERSION, ServerJsonRpcRequest};
 
 mod command_adapter;
 mod http_adapter;
@@ -82,11 +79,11 @@ use crate::{
 #[cfg(test)]
 use mcpg_plugin_backend_sql::SqlBackendPlugin;
 
-/// Outcome of executing a pipeline that may contain elicitation/sampling steps.
+/// Outcome of executing a pipeline that may contain elicitation steps.
 pub(crate) enum PipelineOutcome {
     /// Pipeline executed all steps to completion.
     Complete(ToolCallResult),
-    /// Pipeline suspended for elicitation/sampling — a server request to send to the client.
+    /// Pipeline suspended for elicitation — a server request to send to the client.
     Suspended(ServerJsonRpcRequest),
     /// SEP-2322 multi-entry MRTR — a `gather` step suspended on
     /// several server-to-client requests at once. All are emitted in
@@ -104,7 +101,6 @@ pub(crate) struct PipelineRetry {
     pub request_id: crate::runtime::GatewayRequestId,
     pub trace_context: Option<crate::transports::TraceContext>,
     pub client_capabilities: crate::protocol::ClientCapabilities,
-    pub request_log_level: Option<crate::protocol::v_2026_07_28::wire::meta::LogLevel>,
     pub cancellation_token: Option<tokio_util::sync::CancellationToken>,
 }
 
@@ -155,18 +151,9 @@ pub(crate) struct BackendInvocationRequest {
     pub arguments: Option<Value>,
     /// Expression context for resolving dynamic config fields at call time.
     pub expr_ctx: super::expr::ExprContext,
-    /// Progress token from the request's
-    /// `_meta.io.modelcontextprotocol/progressToken` (else the bare
-    /// `_meta.progressToken`), if provided.
+    /// Progress token from the request's `_meta.progressToken`, if
+    /// provided.
     pub progress_token: Option<Value>,
-    /// SEP-2575 per-request log-level floor for `notifications/message`
-    /// emitted by this request's pipeline (`log` steps), parsed from
-    /// `_meta.io.modelcontextprotocol/logLevel`. Semantics:
-    /// - `Some(level)` → emit only messages at or above `level`;
-    /// - `None` → emit **nothing** (the spec MUST: "If absent, the server
-    ///   MUST NOT send any `notifications/message` notifications for this
-    ///   request.").
-    pub request_log_level: Option<crate::protocol::v_2026_07_28::wire::meta::LogLevel>,
     /// Snapshot of the client's declared capabilities. The executor uses
     /// this to reject pipeline steps that would require a server-to-client
     /// request the client never declared support for (T2-02).
@@ -848,14 +835,14 @@ impl ExecutionDispatcher {
         }
     }
 
-    /// Check if a pipeline profile has any suspending (elicitation/sampling) steps.
+    /// Check if a pipeline profile has any suspending (elicitation/gather) steps.
     pub(crate) fn pipeline_has_suspending_steps(&self, profile: &str) -> bool {
         self.pipeline_configs
             .get(profile)
             .is_some_and(|cfg| cfg.steps.iter().any(|s| s.is_suspending()))
     }
 
-    /// Execute a pipeline that may contain elicitation/sampling steps (suspendable).
+    /// Execute a pipeline that may contain elicitation steps (suspendable).
     /// Returns `Complete` if the pipeline finishes, `Suspended` if it pauses for client input.
     ///
     /// `surface` records which MCP surface initiated the call so that,
@@ -1011,7 +998,7 @@ impl ExecutionDispatcher {
         pipeline_store: &dyn PipelineStore,
         retry: PipelineRetry,
     ) -> PipelineOutcome {
-        // Record the elicitation/sampling step result
+        // Record the elicitation step result
         if state.current_step_index < state.steps.len() {
             let step_id = state.steps[state.current_step_index].id().to_owned();
             state.completed_steps.insert(step_id, step_result);
@@ -1035,7 +1022,6 @@ impl ExecutionDispatcher {
             // The retry's own progress token is not threaded through the
             // resume; progress steps after a resume emit nothing.
             progress_token: None,
-            request_log_level: retry.request_log_level,
             client_capabilities: state.client_capabilities.clone(),
             cancellation_token: retry.cancellation_token,
             // Resume path: idempotency hint is not re-derived; the
@@ -1188,7 +1174,7 @@ impl ExecutionDispatcher {
                         // upstream); bridge to the sync dispatch path the same
                         // way binding plugins do. The gateway serves no
                         // upstream request for input (it declares no
-                        // elicitation or sampling), so an upstream that asks
+                        // elicitation), so an upstream that asks
                         // for input answers the caller with an error. The
                         // request's cancellation ends the wait and is passed
                         // on to the upstream.
@@ -2546,32 +2532,6 @@ mod federated_value_tests {
     }
 }
 
-#[cfg(test)]
-mod log_filter_tests {
-    use super::*;
-    use crate::protocol::v_2026_07_28::wire::meta::LogLevel;
-
-    #[test]
-    fn no_request_floor_suppresses_all() {
-        assert!(log_step_suppressed("error", None));
-        assert!(log_step_suppressed("emergency", None));
-    }
-
-    #[test]
-    fn a_request_floor_suppresses_below_its_minimum() {
-        // Floor Warning: debug/info suppressed, warning/error emit.
-        assert!(log_step_suppressed("debug", Some(LogLevel::Warning)));
-        assert!(log_step_suppressed("info", Some(LogLevel::Warning)));
-        assert!(!log_step_suppressed("warning", Some(LogLevel::Warning)));
-        assert!(!log_step_suppressed("error", Some(LogLevel::Warning)));
-    }
-
-    #[test]
-    fn an_unrecognised_level_emits_under_a_floor() {
-        assert!(!log_step_suppressed("bogus", Some(LogLevel::Error)));
-    }
-}
-
 fn execute_envelope_plugin(
     kind: &str,
     profile: &str,
@@ -3913,20 +3873,6 @@ fn json_body_downstream_error(parse_error: &str) -> DownstreamHttpError {
     }
 }
 
-/// Coerce `max_tokens` for outbound `sampling/createMessage` requests.
-/// MCP marks `maxTokens` as REQUIRED on the wire, but operators may
-/// not care about the value and omit it (defaulting to 0). The sentinel
-/// `0` is replaced with `DEFAULT_SAMPLING_MAX_TOKENS` (4096) so the
-/// outbound envelope is always spec-shaped without forcing operators
-/// to pick a number.
-pub(crate) fn coerce_sampling_max_tokens(configured: u64) -> u64 {
-    if configured == 0 {
-        crate::protocol::DEFAULT_SAMPLING_MAX_TOKENS
-    } else {
-        configured
-    }
-}
-
 /// Extract a human-readable error string from a failed
 /// `ToolCallResult`. Pipelines surface failures as `is_error: true`
 /// with a `Text` content variant carrying the reason; this helper
@@ -3942,22 +3888,6 @@ pub(crate) fn extract_error_message(result: &ToolCallResult) -> Option<String> {
     })
 }
 
-/// Stable correlation hash for the audit-event prompt surface.
-/// BLAKE3 of the canonical role+content concatenation —
-/// short enough to be cheap on the hot path, collision-resistant
-/// enough that audit consumers can join `prompt_hash` across
-/// events without storing the prompt plaintext on the audit lane.
-pub(crate) fn hash_sampling_messages(messages: &[crate::config::SamplingMessageConfig]) -> String {
-    let mut hasher = blake3::Hasher::new();
-    for m in messages {
-        hasher.update(m.role.as_str().as_bytes());
-        hasher.update(b"\x1f"); // unit separator — keep delimiter unambiguous
-        hasher.update(m.content.as_bytes());
-        hasher.update(b"\x1e"); // record separator
-    }
-    format!("blake3:{}", hasher.finalize().to_hex())
-}
-
 /// (SEP-1330, SEP-1034): elicitation `requestedSchema` is a flat object of
 /// `PrimitiveSchemaDefinition` properties, each `default` of its own type.
 /// Config load runs the same check, so a refusal here is a schema that
@@ -3966,8 +3896,8 @@ pub(crate) fn validate_elicitation_requested_schema(schema: Option<&Value>) -> R
     crate::config::elicitation::validate_requested_schema(schema)
 }
 
-/// (SEP-2260): mint a server-request id for an elicitation /
-/// sampling / roots-list emission, asserting that the originating
+/// (SEP-2260): mint a server-request id for an elicitation
+/// emission, asserting that the originating
 /// client request id is non-empty so server-initiated requests are
 /// always traceable back to the inbound JSON-RPC envelope. Cheap
 /// runtime check + a debug_assert that fails loudly in tests.

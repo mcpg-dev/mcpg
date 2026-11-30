@@ -502,14 +502,11 @@ impl CounterKey {
 /// The key of every record, by the row of the state table it stores.
 pub mod keys {
     use super::{
-        CodeRecord, CodeUsedRecord, CounterKey, DcrClientRecord, GrantId, GrantRecord, HandleKind,
-        IdpSessionRecord, LeaseRecord, LinkRecord, LinkRefRecord, Marker, PrincipalGrantRecord,
-        RecordKey, RecordPrefix, RefreshRecord, RefreshUsedRecord, RevokedId, TombstoneRecord,
+        CodeRecord, CodeUsedRecord, CounterKey, GrantId, GrantRecord, HandleKind, IdpSessionRecord,
+        LeaseRecord, LinkRecord, LinkRefRecord, Marker, PrincipalGrantRecord, RecordKey,
+        RecordPrefix, RefreshRecord, RefreshUsedRecord, RevokedId, TombstoneRecord,
         TransactionRecord, handle,
     };
-
-    /// Most bytes of a dynamically registered client id.
-    const MAX_DCR_CLIENT_ID_BYTES: usize = 64;
 
     /// A consent form's request was decided (`consent_used/h(req)`).
     pub fn consent_used(req: &str) -> RecordKey<Marker> {
@@ -623,42 +620,6 @@ pub mod keys {
         RecordKey::new(format_args!(
             "idp_lock/{}",
             handle(HandleKind::Principal, &[principal.as_bytes()])
-        ))
-    }
-
-    /// A dynamically registered client (`dcr/<client_id>`); `None` for an
-    /// id that is not 1 to 64 characters of `[A-Za-z0-9_-]`.
-    pub fn dcr_client(client_id: &str) -> Option<RecordKey<DcrClientRecord>> {
-        let valid = !client_id.is_empty()
-            && client_id.len() <= MAX_DCR_CLIENT_ID_BYTES
-            && client_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        valid.then(|| RecordKey::new(format_args!("dcr/{client_id}")))
-    }
-
-    /// Every dynamically registered client.
-    pub fn dcr_clients() -> RecordPrefix<DcrClientRecord> {
-        RecordPrefix::new("dcr/")
-    }
-
-    /// The number of dynamically registered clients.
-    pub fn dcr_count() -> CounterKey {
-        CounterKey::new("dcr_count")
-    }
-
-    /// The registrations were counted again from the store
-    /// (`dcr_recount`).
-    pub fn dcr_recount() -> RecordKey<Marker> {
-        RecordKey::new("dcr_recount")
-    }
-
-    /// Registrations from one client IP address in the clock hour `hour`
-    /// (Unix seconds / 3600).
-    pub fn dcr_rate(ip: &str, hour: u64) -> CounterKey {
-        CounterKey::new(format_args!(
-            "dcr_rate/{hour}/{}",
-            handle(HandleKind::ClientIp, &[ip.as_bytes()])
         ))
     }
 
@@ -776,8 +737,10 @@ pub enum ClientKind {
     Static,
     /// A Client ID Metadata Document.
     Cimd,
-    /// A dynamic registration.
-    Dcr,
+    /// Any other kind a stored record names, such as `dcr`: no client of it
+    /// authenticates here, and a grant or sign-in of it is refused.
+    #[serde(other)]
+    Unsupported,
 }
 
 impl ClientKind {
@@ -785,7 +748,7 @@ impl ClientKind {
         match self {
             Self::Static => "static",
             Self::Cimd => "cimd",
-            Self::Dcr => "dcr",
+            Self::Unsupported => "unsupported",
         }
     }
 }
@@ -1166,25 +1129,6 @@ impl ConsentMemoryRecord {
     }
 }
 
-/// A dynamically registered client (`dcr/<client_id>`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DcrClientRecord {
-    pub client_id: String,
-    pub client_id_issued_at: u64,
-    #[serde(default)]
-    pub client_name: Option<String>,
-    pub redirect_uris: Vec<String>,
-    pub grant_types: Vec<String>,
-    #[serde(default)]
-    pub response_types: Vec<String>,
-    #[serde(default)]
-    pub application_type: Option<String>,
-    /// RFC 9449 §5.2: every token request of the client carries a DPoP
-    /// proof.
-    #[serde(default)]
-    pub dpop_bound_access_tokens: bool,
-}
-
 /// A link to an IdP sign-in offered to one user (`link/h(id)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkRecord {
@@ -1225,7 +1169,6 @@ impl StateRecord for TombstoneRecord {}
 impl StateRecord for IdpSessionRecord {}
 impl StateRecord for LeaseRecord {}
 impl StateRecord for ConsentMemoryRecord {}
-impl StateRecord for DcrClientRecord {}
 impl StateRecord for LinkRecord {}
 impl StateRecord for LinkRefRecord {}
 

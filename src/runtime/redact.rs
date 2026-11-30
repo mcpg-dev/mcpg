@@ -1,9 +1,9 @@
 //! Shared credential redactor for outbound notification payloads.
 //!
-//! Applied to any JSON payload that leaves the gateway via
-//! `notifications/message` so an operator that accidentally shoves a
-//! bearer token or private-key blob into a log line does not replay it
-//! into the SSE stream or the event store on reconnect.
+//! Applied to any JSON payload that leaves the gateway in an outbound
+//! notification so an operator that accidentally shoves a bearer token or
+//! private-key blob into a payload does not replay it into the SSE stream
+//! or the event store on reconnect.
 //!
 //! The canonical key list, the bare-credential heuristic, and the JSON
 //! walk live in `mcpg-sensitive`; the URL-userinfo scrub for otherwise

@@ -37,8 +37,7 @@
 //!
 //! Clients authenticate with a shared secret, a `private_key_jwt`
 //! assertion or not at all (public clients), and may identify with a
-//! Client ID Metadata Document instead of a registration (`clients`), or,
-//! when the operator opts in, register themselves (RFC 7591, [`dcr`]). The
+//! Client ID Metadata Document instead of a registration (`clients`). The
 //! redirect URIs and PKCE of the authorization endpoint follow
 //! [`redirect`].
 //!
@@ -76,8 +75,6 @@ use mcpg_plugin_identity_oidc_core::resolver::{
 mod clients;
 #[path = "authorization_server_connect.rs"]
 pub mod connect;
-#[path = "authorization_server_dcr.rs"]
-pub mod dcr;
 #[path = "authorization_server_dpop.rs"]
 pub mod dpop;
 #[path = "authorization_server_external_dpop.rs"]
@@ -1520,9 +1517,6 @@ pub struct AuthorizationServer {
     interactive_state: Option<InteractiveState>,
     /// `interactive`, or its defaults.
     interactive: crate::config::InteractiveLoginConfig,
-    /// The SHA-256 digests of the initial access tokens that authorize a
-    /// dynamic registration; the tokens themselves are not kept.
-    registration_token_digests: Vec<dcr::TokenDigest>,
     /// Whether a federation presents the caller's stored IdP sign-in
     /// upstream (`subject_token: idp_refresh_token` or `idp_id_token`).
     federated_idp_sessions: bool,
@@ -1553,7 +1547,6 @@ impl std::fmt::Debug for AuthorizationServer {
             )
             .field("replay", &self.replay)
             .field("interactive_state", &self.interactive_state)
-            .field("dynamic_client_registration", &self.registers_clients())
             .field("dpop", &self.dpop)
             .field("rar", &self.rar)
             .finish_non_exhaustive()
@@ -1727,8 +1720,6 @@ impl AuthorizationServer {
             .collect();
         let advertised_scopes = config.allowed_scopes.clone().unwrap_or_default();
         let interactive = config.interactive_settings().into_owned();
-        let registration_token_digests =
-            dcr::token_digests(&interactive.dynamic_client_registration)?;
         let dpop = dpop::DpopSettings::from_config(
             &config.dpop,
             config.clock_skew_secs,
@@ -1767,7 +1758,6 @@ impl AuthorizationServer {
             replay,
             interactive_state: None,
             interactive,
-            registration_token_digests,
             federated_idp_sessions: false,
             link_resume_wait: connect::LINK_RESUME_WAIT,
             dpop,
@@ -1875,10 +1865,10 @@ impl AuthorizationServer {
     /// it also describes the authorization endpoint: the `code` response
     /// in the query, PKCE with `S256` only, and `iss` in every
     /// authorization response (RFC 9207 §3); the RFC 7009 revocation
-    /// endpoint, where clients authenticate as at the token endpoint; and,
-    /// while dynamic client registration is on, the RFC 7591
-    /// `registration_endpoint`. `offline_access` is never a scope here:
-    /// refresh tokens do not depend on it. With DPoP on, it names the
+    /// endpoint, where clients authenticate as at the token endpoint. There
+    /// is no `registration_endpoint`: clients are registered in `clients`
+    /// or identify with a metadata document. `offline_access` is never a
+    /// scope here: refresh tokens do not depend on it. With DPoP on, it names the
     /// algorithms a proof may use; with authorization details on, the
     /// types a grant may be limited to.
     pub fn metadata(&self) -> serde_json::Value {
@@ -1913,10 +1903,6 @@ impl AuthorizationServer {
                 serde_json::json!(self.endpoint(revocation::REVOCATION_PATH));
             metadata["revocation_endpoint_auth_methods_supported"] =
                 serde_json::json!(auth_methods);
-            if self.registers_clients() {
-                metadata["registration_endpoint"] =
-                    serde_json::json!(self.endpoint(dcr::REGISTRATION_PATH));
-            }
         }
         // RFC 8414 §2: required whenever private_key_jwt is offered.
         if auth_methods.contains(&ClientAuthMethod::PrivateKeyJwt.as_str()) {
@@ -1951,8 +1937,7 @@ impl AuthorizationServer {
 
     /// The client authentication methods some client can use: those of
     /// the registered clients, the two a metadata document may declare
-    /// when unregistered documents are admitted, and `none`, which every
-    /// dynamically registered client uses, while registration is on.
+    /// when unregistered documents are admitted.
     fn token_endpoint_auth_methods(&self) -> Vec<&'static str> {
         let mut offered: Vec<ClientAuthMethod> = self
             .clients
@@ -1965,9 +1950,6 @@ impl AuthorizationServer {
             .is_some_and(clients::ClientMetadataDocuments::admits_unregistered)
         {
             offered.extend([ClientAuthMethod::PrivateKeyJwt, ClientAuthMethod::None]);
-        }
-        if self.registers_clients() {
-            offered.push(ClientAuthMethod::None);
         }
         [
             ClientAuthMethod::ClientSecretBasic,
@@ -2019,15 +2001,6 @@ impl AuthorizationServer {
         let result = self
             .redeem_grant(form, basic_auth, presentation, &mut context)
             .await;
-        if result.is_ok()
-            && matches!(
-                context.grant,
-                TokenGrant::AuthorizationCode | TokenGrant::RefreshToken
-            )
-            && let Some(ref client_id) = context.client_id
-        {
-            self.renew_registration(client_id).await;
-        }
         let redemption = TokenRedemption {
             result,
             context,
@@ -2489,17 +2462,14 @@ impl AuthorizationServer {
         Ok(idp)
     }
 
-    /// Whether `client_id` can authenticate here: a registered client, a
-    /// metadata document URL the configuration admits, or, while dynamic
-    /// client registration is on, a dynamically registered id (whether its
-    /// registration still exists is checked where it is used).
+    /// Whether `client_id` can authenticate here: a registered client, or
+    /// a metadata document URL the configuration admits.
     fn knows_client(&self, client_id: &str) -> bool {
         self.clients.iter().any(|c| c.client_id == client_id)
             || self
                 .client_metadata
                 .as_ref()
                 .is_some_and(|documents| documents.admits(client_id))
-            || (client_id.starts_with(clients::DCR_CLIENT_ID_PREFIX) && self.registers_clients())
     }
 
     /// The roles of a caller with `mapped` roles whose token was minted for
@@ -3015,13 +2985,9 @@ fn authorization_server_metadata_url(issuer: &str) -> String {
 }
 
 /// Whether `idp` admits `client_id`: its `allowed_clients` is empty or
-/// lists the client. A dynamically registered client never satisfies a
-/// non-empty list: the operator vets the clients the list names, and a
-/// registration is self-asserted.
+/// lists the client.
 fn idp_admits_client(idp: &TrustedIdpConfig, client_id: &str) -> bool {
-    idp.allowed_clients.is_empty()
-        || (!client_id.starts_with(clients::DCR_CLIENT_ID_PREFIX)
-            && idp.allowed_clients.iter().any(|c| c == client_id))
+    idp.allowed_clients.is_empty() || idp.allowed_clients.iter().any(|c| c == client_id)
 }
 
 /// The principal namespace of a caller `idp` vouched for. A multi-tenant

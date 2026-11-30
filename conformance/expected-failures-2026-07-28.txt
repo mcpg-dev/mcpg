@@ -1,11 +1,21 @@
-# 2026-07-28 conformance scenarios for features the gateway has not
-# implemented yet. run.sh treats a run whose ONLY failures are listed
-# here as PASS (see the allowlist block in run.sh) — every implemented
-# scenario stays guarded. REMOVE a line when its feature lands; a line
-# that no longer fails shows up in the run log as allowlisted-but-green
-# noise and should also be removed.
+# 2026-07-28 conformance scenarios the gateway fails on purpose: they need
+# a feature the gateway does not serve. run.sh treats a run whose ONLY
+# failures are listed here as PASS (see the allowlist block in run.sh) —
+# every served scenario stays guarded. One scenario name per line, each
+# with its reason on the comment line above it; a line that no longer
+# fails shows up in the run log as allowlisted-but-green noise and should
+# be removed.
 #
-# Empty: every scenario of the suite passes. The conformance configs set
-# `anonymous_rate_limit_per_min: 0` because the suite is one anonymous
-# client on one IP; with the per-IP limit on, its request volume trips
-# the limiter mid-suite (the limiter has its own integration tests).
+# The conformance configs set `anonymous_rate_limit_per_min: 0` because the
+# suite is one anonymous client on one IP; with the per-IP limit on, its
+# request volume trips the limiter mid-suite (the limiter has its own
+# integration tests).
+
+# Roots is deprecated in 2026-07-28; the gateway sends no roots/list.
+input-required-result-basic-list-roots
+# Sampling is deprecated in 2026-07-28; the gateway sends no sampling/createMessage.
+input-required-result-basic-sampling
+# Declares only sampling, so the gateway (elicitation only) has no input request to send.
+input-required-result-capability-check
+# Wants elicitation + sampling + roots/list in one result; the gateway sends only elicitation.
+input-required-result-multiple-input-requests

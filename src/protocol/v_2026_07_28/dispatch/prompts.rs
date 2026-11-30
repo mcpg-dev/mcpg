@@ -103,7 +103,6 @@ pub(crate) async fn dispatch_prompts_get(
         r.retrying(
             crate::runtime::pipeline_store::PipelineSurface::Prompt,
             &params.name,
-            params.meta.as_ref(),
         )
     }) {
         return dispatch_mrtr_resumption(ctx, runtime, services, request_id, resumption).await;

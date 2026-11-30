@@ -360,15 +360,6 @@ fn interactive_login_warnings(
                 .to_owned(),
         );
     }
-    if settings.dynamic_client_registration.enabled {
-        warnings.push(
-            "governance.access.authorization_server.interactive.dynamic_client_registration is \
-             enabled: MCP 2026-07-28 deprecates Dynamic Client Registration (RFC 7591) in favour \
-             of Client ID Metadata Documents. Keep it only for clients that cannot identify with \
-             a metadata document, and enable client_id_metadata_documents for the others"
-                .to_owned(),
-        );
-    }
     for client in &authz.clients {
         for uri in &client.redirect_uris {
             if redirect_uri_kind(uri) == Ok(RedirectUriKind::Loopback(LoopbackHost::Localhost)) {

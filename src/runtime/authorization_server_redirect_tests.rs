@@ -369,8 +369,8 @@ fn trusted_redirects_are_vetted_or_local() {
     assert!(redirect_is_trusted(ClientKind::Static, loopback));
     assert!(!redirect_is_trusted(ClientKind::Cimd, https));
     assert!(redirect_is_trusted(ClientKind::Cimd, loopback));
-    assert!(!redirect_is_trusted(ClientKind::Dcr, https));
-    assert!(redirect_is_trusted(ClientKind::Dcr, loopback));
+    assert!(!redirect_is_trusted(ClientKind::Unsupported, https));
+    assert!(redirect_is_trusted(ClientKind::Unsupported, loopback));
 }
 
 #[test]
@@ -410,7 +410,7 @@ fn response_parameters_keep_the_registered_query() {
 #[test]
 fn consent_follows_the_client_and_its_redirect_uri() {
     use ClientConsent::{Always, Auto, Skip};
-    use ClientKind::{Cimd, Dcr, Static};
+    use ClientKind::{Cimd, Static, Unsupported};
 
     let https_only = static_registration(&["https://app.example/cb"]);
     let mixed = static_registration(&["https://app.example/cb", CLAUDE_CODE_LOOPBACK]);
@@ -435,8 +435,8 @@ fn consent_follows_the_client_and_its_redirect_uri() {
     // A document always asks, remembered only for https.
     assert_eq!(rule(Cimd, Always, &https_only, https), ask(true));
     assert_eq!(rule(Cimd, Skip, &mixed, loopback), ask(false));
-    // A registration always asks and is never remembered.
-    assert_eq!(rule(Dcr, Skip, &https_only, https), ask(false));
+    // A client of a kind this server does not accept is never remembered.
+    assert_eq!(rule(Unsupported, Skip, &https_only, https), ask(false));
 }
 
 #[test]

@@ -32,8 +32,10 @@ cargo run -p mcpg -- --config examples/14-grafana-cloud/config.yaml
 - `gf.mimir.query` — PromQL instant query.
 - `gf.alert.rules` — list Grafana-managed rules.
 
-## Pattern: summarize logs with sampling
+## Pattern: summarize logs with an LLM
 
-A pipeline can layer `gf.loki.query` → `Sampling` to have the
-model summarize a log slice; enable client
-`capabilities.sampling` so the pipeline is allowed to emit.
+A pipeline can layer a Loki `query_range` step → an LLM backend step
+(`anthropic_chat`, `openai_chat`, … from the `dev.mcpg.backend.llm.*`
+plugins) to have a model summarize a log slice. Load the LLM plugin in
+`plugins:` and give the step its `api_key`, `model` and `prompt`; see the
+[pipeline steps reference](https://mcpg.dev/docs/reference/pipeline-steps).

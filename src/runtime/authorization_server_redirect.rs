@@ -79,8 +79,7 @@ pub fn redirect_uri_matches(registered: &RegisteredRedirect, requested: &str) ->
 /// Whether an error may be redirected to a URI of `kind` before the user
 /// approved the request: a registered client's `https://` URI, which the
 /// operator vetted, or a loopback URI, which stays on the user's computer.
-/// A metadata document's or a registration's `https://` URI is
-/// self-asserted.
+/// A metadata document's `https://` URI is self-asserted.
 pub fn redirect_is_trusted(client: ClientKind, kind: RedirectUriKind) -> bool {
     match kind {
         RedirectUriKind::Loopback(_) => true,
@@ -115,32 +114,6 @@ pub fn document_redirect(
         )),
         _ => Ok(registered),
     }
-}
-
-/// `uri`, listed by a dynamic registration, if it is admitted: the
-/// registration syntax, and for an `https://` URI a host `admits_host`
-/// accepts (lower-case). A loopback URI is always admitted. The reason
-/// reads after the URI.
-pub fn registration_redirect(
-    uri: &str,
-    admits_host: impl Fn(&str) -> bool,
-) -> Result<RegisteredRedirect, String> {
-    let registered = RegisteredRedirect::parse(uri)?;
-    if registered.kind != RedirectUriKind::Https {
-        return Ok(registered);
-    }
-    let host = url::Url::parse(uri)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
-        .unwrap_or_default();
-    if host.is_empty() || !admits_host(&host) {
-        return Err(format!(
-            "is on host `{host}`, which dynamic_client_registration.allowed_redirect_hosts does \
-             not admit; a registration may use loopback redirect URIs and https:// on the hosts \
-             the operator lists"
-        ));
-    }
-    Ok(registered)
 }
 
 /// The redirect URIs a client registered: the usable ones, the ones a
@@ -190,23 +163,6 @@ impl RedirectRegistration {
             match document_redirect(uri, &client_host, config) {
                 Ok(registered) => registration.usable.push(registered),
                 Err(reason) => registration.refused.push((uri.to_owned(), reason)),
-            }
-        }
-        registration
-    }
-
-    /// The `redirect_uris` of a dynamic registration, each admitted by
-    /// [`registration_redirect`] under `admits_host` or set aside with the
-    /// reason: a host no longer admitted stops matching.
-    pub fn from_registration(entries: &[String], admits_host: impl Fn(&str) -> bool) -> Self {
-        let mut registration = Self {
-            listed: entries.len(),
-            ..Self::default()
-        };
-        for uri in entries {
-            match registration_redirect(uri, &admits_host) {
-                Ok(registered) => registration.usable.push(registered),
-                Err(reason) => registration.refused.push((uri.clone(), reason)),
             }
         }
         registration
@@ -301,8 +257,8 @@ pub enum RedirectError {
     Invalid(String),
     /// It matches no redirect URI the client registered.
     NotRegistered,
-    /// The client's metadata document or dynamic registration lists it,
-    /// but this server refuses it; the reason reads after the URI.
+    /// The client's metadata document lists it, but this server refuses
+    /// it; the reason reads after the URI.
     Refused(String),
 }
 
@@ -320,8 +276,8 @@ impl RedirectError {
                     .to_owned()
             }
             Self::Refused(reason) => format!(
-                "redirect_uri is listed by the client's metadata document or registration, but \
-                 refused: it {reason}"
+                "redirect_uri is listed by the client's metadata document, but refused: it \
+                 {reason}"
             ),
         }
     }
@@ -362,8 +318,7 @@ pub enum ConsentRule {
     /// Shown, unless `rememberable` and an approval the browser's consent
     /// memory holds covers the request. Only an `https://` redirect URI of
     /// a registered or metadata document client is remembered: any program
-    /// on the user's computer can receive a loopback one, and a
-    /// registration is self-asserted.
+    /// on the user's computer can receive a loopback one.
     Ask { rememberable: bool },
 }
 
@@ -392,7 +347,7 @@ pub fn consent_rule(
         ClientKind::Cimd => ConsentRule::Ask {
             rememberable: https,
         },
-        ClientKind::Dcr => ConsentRule::Ask {
+        ClientKind::Unsupported => ConsentRule::Ask {
             rememberable: false,
         },
     }
@@ -405,10 +360,9 @@ pub struct AuthorizeClient {
     pub client_id: String,
     pub kind: ClientKind,
     /// The name the consent page shows; `None` shows the `client_id`. A
-    /// document's or a registration's is self-asserted
-    /// ([`client_display_name`]).
+    /// document's is self-asserted ([`client_display_name`]).
     pub name: Option<String>,
-    /// The `application_type` a document or registration declares; it is
+    /// The `application_type` a document declares; it is
     /// recorded, not acted on.
     pub application_type: Option<String>,
     pub redirect: ResolvedRedirect,
@@ -435,17 +389,15 @@ pub enum AuthorizeClientError {
     InvalidDocument(String),
     /// The client's metadata document cannot be fetched now: retryable.
     DocumentUnavailable,
-    /// The client's dynamic registration cannot be read now: retryable.
-    RegistrationUnavailable,
     Redirect(RedirectError),
 }
 
 impl AuthorizeClientError {
-    /// The HTTP status of the page: 503 while a document or a
-    /// registration cannot be read, else 400.
+    /// The HTTP status of the page: 503 while a document cannot be read,
+    /// else 400.
     pub fn status(&self) -> u16 {
         match self {
-            Self::DocumentUnavailable | Self::RegistrationUnavailable => 503,
+            Self::DocumentUnavailable => 503,
             _ => 400,
         }
     }
@@ -456,7 +408,7 @@ impl AuthorizeClientError {
             Self::MissingClientId | Self::Redirect(_) => "invalid_request",
             Self::UnknownClient | Self::InvalidDocument(_) => "invalid_client",
             Self::Unauthorized(_) => "unauthorized_client",
-            Self::DocumentUnavailable | Self::RegistrationUnavailable => "temporarily_unavailable",
+            Self::DocumentUnavailable => "temporarily_unavailable",
         }
     }
 
@@ -474,9 +426,6 @@ impl AuthorizeClientError {
             Self::DocumentUnavailable => {
                 "the client's metadata document cannot be fetched right now; retry shortly"
                     .to_owned()
-            }
-            Self::RegistrationUnavailable => {
-                "the client's registration cannot be read right now; retry shortly".to_owned()
             }
             Self::Redirect(problem) => problem.description(),
         }

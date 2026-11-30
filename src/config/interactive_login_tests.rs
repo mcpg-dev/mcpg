@@ -155,11 +155,6 @@ fn login_and_interactive_settings_take_their_defaults() {
     assert_eq!(settings.revalidate_interval_secs(), 900);
     assert!(settings.idp_sessions.revoke_superseded && settings.idp_sessions.connect_page);
     assert_eq!(settings.idp_session_max_age_secs(), 30 * 86_400);
-    let dcr = &settings.dynamic_client_registration;
-    assert!(!dcr.enabled && !dcr.allow_open && dcr.allowed_redirect_hosts.is_empty());
-    assert_eq!(dcr.client_ttl_secs, 30 * 86_400);
-    assert_eq!(dcr.max_clients, 1_000);
-    assert_eq!(dcr.registrations_per_hour_per_ip, 20);
 
     let ResolvedInteractiveStore::File { dir } = settings.resolved_store(&config.cluster) else {
         panic!("a single node defaults to the file store");
@@ -210,13 +205,6 @@ fn every_interactive_key_parses() {
           revoke_superseded: false
           max_age_secs: 86400
           connect_page: false
-        dynamic_client_registration:
-          enabled: true
-          initial_access_tokens: [\"${{secret.DCR_TOKEN}}\"]
-          allowed_redirect_hosts: [www.cursor.com]
-          client_ttl_secs: 86400
-          max_clients: 10
-          registrations_per_hour_per_ip: 0
         store:
           kind: file
           dir: /var/lib/mcpg/oauth
@@ -267,8 +255,6 @@ fn debug_renderings_redact_secrets() {
         kid: "k1".to_owned(),
         secret: "STATE-KEY-SENTINEL".to_owned(),
     });
-    settings.dynamic_client_registration.initial_access_tokens =
-        vec!["DCR-TOKEN-SENTINEL-0123456789abcdef".to_owned()];
     let mut keyed = config.clone();
     login(&mut keyed).client_secret = None;
     login(&mut keyed).private_key = Some("PRIVATE-KEY-SENTINEL".to_owned());
@@ -276,7 +262,6 @@ fn debug_renderings_redact_secrets() {
     for secret in [
         "LOGIN-SECRET-SENTINEL",
         "STATE-KEY-SENTINEL",
-        "DCR-TOKEN-SENTINEL",
         "PRIVATE-KEY-SENTINEL",
     ] {
         assert!(!rendered.contains(secret), "{secret} leaked");
@@ -994,123 +979,53 @@ fn redaction_masks_state_key_material_by_field_name() {
     assert_eq!(admin[0]["kid"], "as-state-2026-09");
 }
 
+/// A `dynamic_client_registration` block, whatever it holds, fails the
+/// load with the key and its replacements named, not as an unknown field.
 #[test]
-fn dynamic_registration_needs_tokens_or_an_open_door() {
-    let with_dcr = |edit: fn(&mut DynamicClientRegistrationConfig)| {
-        let mut config = base();
-        let dcr = &mut interactive(&mut config).dynamic_client_registration;
-        dcr.enabled = true;
-        edit(dcr);
-        config
-    };
-    assert!(refused(&with_dcr(|_| {})).contains("needs initial_access_tokens, or allow_open"));
-    with_dcr(|d| d.allow_open = true)
-        .validate()
-        .expect("open registration");
-    with_dcr(|d| d.initial_access_tokens = vec!["${secret.DCR_TOKEN}".to_owned()])
-        .validate()
-        .expect("a placeholder token");
-    let err = refused(&with_dcr(|d| {
-        d.initial_access_tokens = vec!["short".to_owned()]
-    }));
-    assert!(
-        err.contains("at least 32 bytes") && !err.contains("short`"),
-        "{err}"
-    );
-    let err = refused(&with_dcr(|d| {
-        d.allow_open = true;
-        d.allowed_redirect_hosts = vec!["https://www.cursor.com".to_owned()];
-    }));
-    assert!(err.contains("bare host name"), "{err}");
-    let err = refused(&with_dcr(|d| {
-        d.allow_open = true;
-        d.client_ttl_secs = 60;
-    }));
-    assert!(err.contains("client_ttl_secs"), "{err}");
-    let err = refused(&with_dcr(|d| {
-        d.allow_open = true;
-        d.max_clients = 0;
-    }));
-    assert!(err.contains("max_clients"), "{err}");
+fn a_dynamic_client_registration_block_is_refused_with_its_replacement() {
+    for block in [
+        "dynamic_client_registration:\n          enabled: false\n",
+        "dynamic_client_registration:\n          enabled: true\n          allow_open: true\n",
+        "dynamic_client_registration: {}\n",
+        "dynamic_client_registration:\n",
+    ] {
+        let yaml = format!("{BASE}      interactive:\n        {block}");
+        let err = serde_yaml::from_str::<AppConfig>(&yaml)
+            .expect_err("a dynamic_client_registration block is refused")
+            .to_string();
+        assert!(
+            err.contains(
+                "governance.access.authorization_server.interactive.dynamic_client_registration \
+                 is not supported"
+            ) && err.contains("Client ID Metadata Documents")
+                && err.contains("client_id_metadata_documents")
+                && err.contains("clients[]")
+                && !err.contains("unknown field"),
+            "{block}: {err}"
+        );
+    }
 }
 
+/// The refusal never comes back out: a parsed config serializes without
+/// the key, and the schema does not offer it.
 #[test]
-fn a_registered_client_id_may_not_take_the_registration_prefix() {
+fn dynamic_client_registration_is_neither_serialized_nor_in_the_schema() {
     let mut config = base();
-    authz(&mut config).clients.push(public_client(
-        &format!("{DCR_CLIENT_ID_PREFIX}operator"),
-        &["http://127.0.0.1/cb"],
-    ));
-    let err = refused(&config);
-    assert!(
-        err.contains("starts with `mcpgdcr_`") && err.contains("dynamically registered"),
-        "{err}"
-    );
+    interactive(&mut config);
+    let value = serde_json::to_value(&config).expect("serializes");
+    let interactive = &value["governance"]["access"]["authorization_server"]["interactive"];
+    assert!(interactive.is_object(), "{interactive}");
+    assert!(interactive.get("dynamic_client_registration").is_none());
+    let schema = serde_json::to_string(&schemars::schema_for!(InteractiveLoginConfig))
+        .expect("the schema serializes");
+    assert!(!schema.contains("dynamic_client_registration"), "{schema}");
 }
 
 #[test]
-fn dynamic_registration_alone_admits_clients() {
+fn a_config_without_clients_or_documents_is_refused() {
     let mut config = base();
     authz(&mut config).clients.clear();
     assert!(refused(&config).contains("must register at least one OAuth client"));
-    let dcr = &mut interactive(&mut config).dynamic_client_registration;
-    dcr.enabled = true;
-    dcr.allow_open = true;
-    config
-        .validate()
-        .expect("clients may come only by registration");
-}
-
-#[test]
-fn a_registration_redirect_host_is_an_exact_host_or_a_subdomain() {
-    let dcr = DynamicClientRegistrationConfig {
-        allowed_redirect_hosts: vec!["Cursor.com".to_owned()],
-        ..Default::default()
-    };
-    assert!(dcr.admits_redirect_host("cursor.com"));
-    assert!(dcr.admits_redirect_host("www.cursor.com"));
-    assert!(!dcr.admits_redirect_host("evilcursor.com"));
-    assert!(!dcr.admits_redirect_host("cursor.com.evil.example"));
-    assert!(!DynamicClientRegistrationConfig::default().admits_redirect_host("cursor.com"));
-}
-
-#[test]
-fn config_check_describes_dynamic_registration() {
-    let mut config = base();
-    assert!(
-        !interactive_login_summary(&config)
-            .join("\n")
-            .contains("dynamic client registration"),
-        "off by default"
-    );
-    let dcr = &mut interactive(&mut config).dynamic_client_registration;
-    dcr.enabled = true;
-    dcr.initial_access_tokens = vec!["${secret.DCR_TOKEN}".to_owned()];
-    let text = interactive_login_summary(&config).join("\n");
-    assert!(
-        text.contains(
-            "dynamic client registration at https://mcp.example.com/oauth/register: with one of \
-             1 initial access tokens; loopback redirect URIs only"
-        ),
-        "{text}"
-    );
-    assert!(!text.contains("DCR_TOKEN"), "{text}");
-    interactive(&mut config)
-        .dynamic_client_registration
-        .allow_open = true;
-    let text = interactive_login_summary(&config).join("\n");
-    assert!(
-        text.contains("open to anyone, or with one of 1 initial access tokens"),
-        "{text}"
-    );
-    let dcr = &mut interactive(&mut config).dynamic_client_registration;
-    dcr.initial_access_tokens.clear();
-    dcr.allowed_redirect_hosts = vec!["www.cursor.com".to_owned()];
-    let text = interactive_login_summary(&config).join("\n");
-    assert!(
-        text.contains("open to anyone; loopback redirect URIs, and https:// on www.cursor.com"),
-        "{text}"
-    );
 }
 
 // ── subject tokens, reserved attributes, scope descriptions ──────────
@@ -1523,21 +1438,6 @@ fn a_login_without_offline_access_warns() {
     let found = warnings(&config);
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].contains("lacks `offline_access`"), "{}", found[0]);
-}
-
-#[test]
-fn enabled_dynamic_registration_warns_that_it_is_deprecated() {
-    let mut config = base();
-    let dcr = &mut interactive(&mut config).dynamic_client_registration;
-    dcr.enabled = true;
-    dcr.allow_open = true;
-    let found = warnings(&config);
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert!(
-        found[0].contains("deprecates Dynamic Client Registration"),
-        "{}",
-        found[0]
-    );
 }
 
 #[test]

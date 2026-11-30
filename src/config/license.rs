@@ -45,12 +45,6 @@ pub struct LicenseConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
 
-    /// Deprecated and ignored. A license verifies only against the MCPG
-    /// issuer keys compiled into the binary, never a key from configuration;
-    /// setting this logs a warning.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pubkey_pem: Option<String>,
-
     /// Declares this deployment non-production. Entitlement-gated
     /// plugins and feature-gated config blocks (interactive sign-in, DPoP
     /// and rich authorization requests at the embedded authorization

@@ -21,9 +21,8 @@ pub use v_2026_07_28::handler::{Handler, StreamPlan};
 
 pub use mcpg_mcp_wire::{
     BlobResourceContents, CancelledNotificationParams, CapabilityFlag, ClientCapabilities,
-    ClientElicitationCapability, ClientMessage, ClientRootsCapability, ClientSamplingCapability,
-    CompletionArgument, CompletionCompleteParams, CompletionContext, CompletionReference,
-    CompletionResult, CompletionValues, ContentAnnotations, DEFAULT_SAMPLING_MAX_TOKENS,
+    ClientElicitationCapability, ClientMessage, CompletionArgument, CompletionCompleteParams,
+    CompletionContext, CompletionReference, CompletionResult, CompletionValues, ContentAnnotations,
     ElicitationCreateParams, EmbeddedResource, HEADER_MISMATCH_CODE, INTERNAL_ERROR_CODE,
     INVALID_PARAMS_CODE, INVALID_REQUEST_CODE, Icon, JSONRPC_VERSION, JsonRpcError,
     JsonRpcErrorBody, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, JsonRpcSuccess,
@@ -33,8 +32,6 @@ pub use mcpg_mcp_wire::{
     PromptGetResult, PromptMessage, PromptMessageContent, ProtocolError, ProtocolHttpResponse,
     ProtocolResponse, ResourceContents, ResourceReadParams, ResourceReadResult, ResourceTemplate,
     ResourceTextContents, ResourceUpdatedNotification, ResourceUpdatedParams,
-    SUPPORTED_PROTOCOL_VERSION, SamplingCreateMessageParams, SamplingIncludeContext,
-    SamplingMessage, SamplingMessageContent, SamplingRole, SamplingToolChoice,
-    SamplingToolChoiceMode, ServerJsonRpcRequest, Task, TaskStatus, ToolCallParams, ToolCallResult,
-    ToolContent, UNSUPPORTED_PROTOCOL_VERSION_CODE, parse_client_message, sampling_tool_problem,
+    SUPPORTED_PROTOCOL_VERSION, ServerJsonRpcRequest, Task, TaskStatus, ToolCallParams,
+    ToolCallResult, ToolContent, UNSUPPORTED_PROTOCOL_VERSION_CODE, parse_client_message,
 };

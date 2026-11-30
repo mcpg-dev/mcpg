@@ -1,8 +1,8 @@
 //! Interactive sign-in at the embedded authorization server: the
 //! `trusted_idps[].login` upstream client, the
 //! `authorization_server.interactive` settings, the redirect URI rules
-//! shared by registered clients, metadata documents and dynamic
-//! registration, and the identity attributes the gateway reserves.
+//! shared by registered clients and metadata documents, and the identity
+//! attributes the gateway reserves.
 //!
 //! An MCP client that cannot present an ID-JAG signs its user in through
 //! the browser: the gateway's authorization endpoint sends the user to the
@@ -634,9 +634,15 @@ pub struct InteractiveLoginConfig {
     /// The stored IdP sign-in of each user.
     #[serde(default)]
     pub idp_sessions: IdpSessionsConfig,
-    /// RFC 7591 dynamic client registration at `POST /oauth/register`.
-    #[serde(default)]
-    pub dynamic_client_registration: DynamicClientRegistrationConfig,
+    /// Not a setting: present, the config is refused with
+    /// [`DYNAMIC_CLIENT_REGISTRATION_REFUSED`].
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "refuse_dynamic_client_registration"
+    )]
+    #[schemars(skip)]
+    dynamic_client_registration: NoDynamicClientRegistration,
     /// The gateway's own Client ID Metadata Document, which identifies it
     /// as an OAuth client at a login IdP that has no pre-registered
     /// `trusted_idps[].login.client_id`.
@@ -677,7 +683,7 @@ impl Default for InteractiveLoginConfig {
             consent: ConsentConfig::default(),
             refresh_tokens: RefreshTokensConfig::default(),
             idp_sessions: IdpSessionsConfig::default(),
-            dynamic_client_registration: DynamicClientRegistrationConfig::default(),
+            dynamic_client_registration: NoDynamicClientRegistration,
             client_metadata_document: ClientMetadataDocumentConfig::default(),
             store: None,
             state_keys: Vec::new(),
@@ -686,8 +692,7 @@ impl Default for InteractiveLoginConfig {
 }
 
 /// The consent page (`interactive.consent`). It is shown to every
-/// dynamically registered client, to every metadata-document client and
-/// to a registered client whose redirect URIs are not all https (see
+/// metadata-document client and to a registered client whose redirect URIs are not all https (see
 /// `clients[].consent`), before the user is sent to the IdP.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -698,8 +703,8 @@ pub struct ConsentConfig {
     /// read or forged, and a replaced state key forgets it. Only approvals
     /// for an `https://` redirect URI of a registered (`clients[]`) or
     /// metadata-document client are remembered, for that exact client,
-    /// redirect URI and set of scopes; a loopback redirect URI or a
-    /// dynamically registered client asks every time. `prompt=consent`
+    /// redirect URI and set of scopes; a loopback redirect URI asks
+    /// every time. `prompt=consent`
     /// always asks.
     #[serde(default = "default_consent_remember_days")]
     pub remember_days: u32,
@@ -823,120 +828,30 @@ impl Default for IdpSessionsConfig {
     }
 }
 
-/// Dynamic client registration (`interactive.dynamic_client_registration`,
-/// RFC 7591) at `POST /oauth/register`, for MCP clients that have neither
-/// a `clients[]` entry nor a Client ID Metadata Document. A registered
-/// client is public (`token_endpoint_auth_method: none`, PKCE), may use
-/// only `authorization_code` and, when it registers it, `refresh_token`,
-/// never redeems ID-JAGs, always sees the consent page (an approval is
-/// never remembered), and never satisfies a non-empty
-/// `trusted_idps[].allowed_clients`. What a client registers is its own
-/// claim (RFC 7591 §5): the gateway keeps its redirect URIs, grant types,
-/// `client_name` (shown on the consent page as unverified),
-/// `application_type` and, while `dpop.enabled`, `dpop_bound_access_tokens`
-/// (RFC 9449 §5.2), and ignores every other member, logos and URLs
-/// included. A registration is kept sealed like every sign-in record and
-/// removed after `client_ttl_secs` without use; the client is then
-/// unknown, and a grant of it is revoked when the client next presents
-/// one of that grant's tokens at the token or revocation endpoint. MCP
-/// `2026-07-28` deprecates Dynamic Client Registration in favour of Client
-/// ID Metadata Documents: when enabled, the gateway warns at config load,
-/// and counts each registration in
-/// `mcpg_deprecated_feature_used_total{feature="dynamic_client_registration"}`.
-#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct DynamicClientRegistrationConfig {
-    /// Serve `POST /oauth/register` and advertise it as the
-    /// `registration_endpoint`. Needs `initial_access_tokens` or
-    /// `allow_open`.
-    #[serde(default)]
-    pub enabled: bool,
-    /// Bearer tokens that authorize a registration (RFC 7591 §3,
-    /// `Authorization: Bearer <token>`), each at least 32 bytes. Supply
-    /// via `${secret.NAME}`; the server keeps only their SHA-256 digests.
-    /// A request that presents a token not listed is refused, with
-    /// `allow_open` too.
-    #[serde(default)]
-    pub initial_access_tokens: Vec<String>,
-    /// Accept registrations without an initial access token, from anyone
-    /// who can reach the gateway.
-    #[serde(default)]
-    pub allow_open: bool,
-    /// Hosts an `https://` redirect URI of a registration may use: an
-    /// exact host, or a parent domain of it. Empty = loopback redirect URIs
-    /// only (`http://127.0.0.1`, `http://[::1]`, `http://localhost`, any
-    /// port). An `https://` URI on another host is left out of the
-    /// registration, whose answer lists the URIs kept (RFC 7591 §3.2.1); a
-    /// registration with none left, or one that lists a malformed URI, a
-    /// private-use scheme or `http://` off loopback, is refused
-    /// (`invalid_redirect_uri`). A URI whose host is later removed from
-    /// this list stops matching.
-    #[serde(default)]
-    pub allowed_redirect_hosts: Vec<String>,
-    /// A registration unused for this long is removed, in seconds
-    /// (86400–7776000). Only a successful use restarts it: a code issued
-    /// to the client, a code or refresh token it redeemed, or a token of
-    /// its own it revoked.
-    #[serde(default = "default_dcr_client_ttl_secs")]
-    pub client_ttl_secs: u64,
-    /// Most registrations kept at once, across replicas (1–100000). A
-    /// registration beyond it is answered `503` until older ones are
-    /// removed.
-    #[serde(default = "default_dcr_max_clients")]
-    pub max_clients: u32,
-    /// Registrations accepted from one client IP address per clock hour,
-    /// counted across replicas; the IP is found as for
-    /// `authorization_server.rate_limit_per_min`. A registration beyond it
-    /// is answered `429` with `Retry-After`. `0` = unlimited.
-    #[serde(default = "default_dcr_registrations_per_hour_per_ip")]
-    pub registrations_per_hour_per_ip: u32,
-}
+/// Message for an `interactive.dynamic_client_registration` key, which
+/// this authorization server does not accept in any form.
+pub const DYNAMIC_CLIENT_REGISTRATION_REFUSED: &str = "governance.access.authorization_server.interactive.dynamic_client_registration is not \
+     supported: the authorization server offers no dynamic client registration (RFC 7591). \
+     Delete the block, and identify MCP clients with Client ID Metadata Documents \
+     (governance.access.authorization_server.client_id_metadata_documents) or register them \
+     in governance.access.authorization_server.clients[]";
 
-/// Prefix of the `client_id` of a dynamically registered client, which a
-/// `clients[]` entry may not use.
-pub const DCR_CLIENT_ID_PREFIX: &str = "mcpgdcr_";
+/// The value of an `interactive.dynamic_client_registration` key, which
+/// never parses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct NoDynamicClientRegistration;
 
-impl DynamicClientRegistrationConfig {
-    /// Whether an `https://` redirect URI of a registration may use
-    /// `host`, lower-case: `allowed_redirect_hosts` lists it or a parent
-    /// domain of it.
-    pub fn admits_redirect_host(&self, host: &str) -> bool {
-        super::access::host_is_allowed(host, &self.allowed_redirect_hosts)
-    }
-}
-
-impl Default for DynamicClientRegistrationConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            initial_access_tokens: Vec::new(),
-            allow_open: false,
-            allowed_redirect_hosts: Vec::new(),
-            client_ttl_secs: default_dcr_client_ttl_secs(),
-            max_clients: default_dcr_max_clients(),
-            registrations_per_hour_per_ip: default_dcr_registrations_per_hour_per_ip(),
-        }
-    }
-}
-
-impl std::fmt::Debug for DynamicClientRegistrationConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DynamicClientRegistrationConfig")
-            .field("enabled", &self.enabled)
-            .field(
-                "initial_access_tokens",
-                &format_args!("[{} redacted]", self.initial_access_tokens.len()),
-            )
-            .field("allow_open", &self.allow_open)
-            .field("allowed_redirect_hosts", &self.allowed_redirect_hosts)
-            .field("client_ttl_secs", &self.client_ttl_secs)
-            .field("max_clients", &self.max_clients)
-            .field(
-                "registrations_per_hour_per_ip",
-                &self.registrations_per_hour_per_ip,
-            )
-            .finish()
-    }
+/// Refuses the `dynamic_client_registration` key whatever its value, so that
+/// the error names the replacement instead of an unknown field.
+fn refuse_dynamic_client_registration<'de, D>(
+    _: D,
+) -> std::result::Result<NoDynamicClientRegistration, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Err(serde::de::Error::custom(
+        DYNAMIC_CLIENT_REGISTRATION_REFUSED,
+    ))
 }
 
 /// Path of the gateway's own Client ID Metadata Document under the issuer.
@@ -1131,15 +1046,6 @@ fn default_max_grants_per_principal() -> u32 {
 fn default_idp_unavailable_grace_secs() -> u64 {
     3_600
 }
-fn default_dcr_client_ttl_secs() -> u64 {
-    30 * 86_400
-}
-fn default_dcr_max_clients() -> u32 {
-    1_000
-}
-fn default_dcr_registrations_per_hour_per_ip() -> u32 {
-    20
-}
 
 const ACCESS_TOKEN_TTL_SECS: std::ops::RangeInclusive<u64> = 60..=3_600;
 const AUTHORIZATION_CODE_TTL_SECS: std::ops::RangeInclusive<u64> = 10..=600;
@@ -1155,9 +1061,6 @@ const MAX_GRANTS_PER_PRINCIPAL: std::ops::RangeInclusive<u32> = 1..=1_000;
 const REVALIDATE_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 60..=86_400;
 const MAX_IDP_UNAVAILABLE_GRACE_SECS: u64 = 86_400;
 const IDP_SESSION_MAX_AGE_SECS: std::ops::RangeInclusive<u64> = 3_600..=365 * 86_400;
-const MIN_INITIAL_ACCESS_TOKEN_BYTES: usize = 32;
-const DCR_CLIENT_TTL_SECS: std::ops::RangeInclusive<u64> = 86_400..=90 * 86_400;
-const DCR_MAX_CLIENTS: std::ops::RangeInclusive<u32> = 1..=100_000;
 const MAX_STATE_KID_CHARS: usize = 64;
 const STATE_KEY_BYTES: usize = 32;
 
@@ -1360,7 +1263,6 @@ impl InteractiveLoginConfig {
                 IDP_SESSION_MAX_AGE_SECS,
             )?;
         }
-        self.validate_dynamic_client_registration(prefix)?;
         self.client_metadata_document.validate(prefix)?;
         if let Some(ref store) = self.store {
             match (store.kind, &store.dir) {
@@ -1440,50 +1342,6 @@ impl InteractiveLoginConfig {
             );
         }
         Ok(())
-    }
-
-    fn validate_dynamic_client_registration(&self, prefix: &str) -> Result<()> {
-        let dcr = &self.dynamic_client_registration;
-        let at = format!("{prefix}.dynamic_client_registration");
-        if dcr.enabled && dcr.initial_access_tokens.is_empty() && !dcr.allow_open {
-            bail!(
-                "{at}.enabled needs initial_access_tokens, or allow_open: true to accept \
-                 registrations from anyone"
-            );
-        }
-        let mut seen = BTreeSet::new();
-        for token in &dcr.initial_access_tokens {
-            if !is_placeholder(token) && token.len() < MIN_INITIAL_ACCESS_TOKEN_BYTES {
-                bail!(
-                    "{at}.initial_access_tokens: every token must be at least \
-                     {MIN_INITIAL_ACCESS_TOKEN_BYTES} bytes"
-                );
-            }
-            if !seen.insert(token.as_str()) {
-                bail!("{at}.initial_access_tokens lists one token more than once");
-            }
-        }
-        for host in &dcr.allowed_redirect_hosts {
-            if host.trim().is_empty()
-                || host.contains(['/', '@', ':', '*'])
-                || host.chars().any(char::is_whitespace)
-            {
-                bail!(
-                    "{at}.allowed_redirect_hosts entry `{host}` must be a bare host name, such as \
-                     `www.cursor.com`"
-                );
-            }
-        }
-        check_range(
-            &format!("{at}.client_ttl_secs"),
-            dcr.client_ttl_secs,
-            DCR_CLIENT_TTL_SECS,
-        )?;
-        check_range(
-            &format!("{at}.max_clients"),
-            dcr.max_clients,
-            DCR_MAX_CLIENTS,
-        )
     }
 
     fn validate_state_keys(&self, prefix: &str) -> Result<()> {
@@ -2065,31 +1923,6 @@ pub fn interactive_login_summary(config: &AppConfig) -> Vec<String> {
         ));
     }
     lines.push(format!("IdP scopes: {}", login.scopes.join(" ")));
-    let registration = &settings.dynamic_client_registration;
-    if registration.enabled {
-        let who = match (
-            registration.allow_open,
-            registration.initial_access_tokens.len(),
-        ) {
-            (true, 0) => "open to anyone".to_owned(),
-            (true, tokens) => {
-                format!("open to anyone, or with one of {tokens} initial access tokens")
-            }
-            (false, tokens) => format!("with one of {tokens} initial access tokens"),
-        };
-        let redirects = if registration.allowed_redirect_hosts.is_empty() {
-            "loopback redirect URIs only".to_owned()
-        } else {
-            format!(
-                "loopback redirect URIs, and https:// on {}",
-                registration.allowed_redirect_hosts.join(", ")
-            )
-        };
-        lines.push(format!(
-            "dynamic client registration at {}/oauth/register: {who}; {redirects}",
-            authz.issuer.trim_end_matches('/')
-        ));
-    }
     let store = match settings.resolved_store(&config.cluster) {
         ResolvedInteractiveStore::Cluster if config.cluster.is_single_node() => {
             "process memory (the single-node coordinator)".to_owned()

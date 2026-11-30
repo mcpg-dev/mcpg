@@ -96,9 +96,8 @@ mod webhooks;
 pub(crate) use discovery::{
     aauth_authorize_handler, aauth_jwks_handler, aauth_resource_metadata_handler,
     aauth_revoke_handler, oauth_authorization_server_metadata_handler, oauth_jwks_handler,
-    oauth_protected_resource_handler, oauth_register_handler, oauth_revoke_handler,
-    oauth_token_handler, poppy_document_handler, served_registry_list_handler,
-    served_registry_version_handler,
+    oauth_protected_resource_handler, oauth_revoke_handler, oauth_token_handler,
+    poppy_document_handler, served_registry_list_handler, served_registry_version_handler,
 };
 pub(crate) use identity::{build_full_request_context, lift_idempotency_key_header};
 pub(crate) use oauth_browser::{
@@ -351,8 +350,7 @@ pub fn router(state: AppState, health_path: &str, mcp_path: &str) -> Router {
 
     // OAuth 2.1 Protected Resource Metadata (RFC 9728) and the embedded EMA
     // authorization server (RFC 8414 metadata, the token endpoint and its
-    // JWKS, and interactive sign-in's pages, RFC 7009 revocation and RFC 7591
-    // registration). Mounted
+    // JWKS, and interactive sign-in's pages and RFC 7009 revocation). Mounted
     // unconditionally: each handler reads the live config or runtime and
     // answers 404 while its block is unset, so a hot reload that adds or
     // removes one takes effect without a restart. The PRM is
@@ -404,10 +402,6 @@ pub fn router(state: AppState, health_path: &str, mcp_path: &str) -> Router {
         .route(
             crate::runtime::authorization_server::revocation::REVOCATION_PATH,
             post(oauth_revoke_handler),
-        )
-        .route(
-            crate::runtime::authorization_server::dcr::REGISTRATION_PATH,
-            post(oauth_register_handler),
         )
         .route(
             crate::runtime::authorization_server::interactive::AUTHORIZE_PATH,

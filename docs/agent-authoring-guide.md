@@ -90,8 +90,8 @@ List it under `mcp.capabilities.resource_templates[]` and set `uri_template:`.
 ### Pipeline
 
 Multi-step orchestration. Use `backend: { kind: pipeline }` with a list of `steps`.
-Steps can call other backends, suspend for `elicitation` /
-`sampling`, read `roots`, branch, retry, transform, and merge.
+Steps can call other backends (including an LLM backend), suspend for
+`elicitation`, branch, retry, transform, and merge.
 
 ---
 
@@ -316,7 +316,7 @@ mcp:
 ```
 
 Pipeline steps are themselves backend calls (`http`, `command`, `sql_tx`, …) plus
-control steps (`elicitation`, `sampling`, `cel_gate`, `gather`, `log`, …). See
+control steps (`elicitation`, `cel_gate`, `gather`, `progress`, …). See
 `apps/gateway/docs/pipelines.md` for the full step grammar.
 
 ---

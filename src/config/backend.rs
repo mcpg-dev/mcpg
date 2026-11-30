@@ -582,18 +582,6 @@ fn default_elicitation_timeout_ms() -> u64 {
     60_000
 }
 
-fn default_sampling_timeout_ms() -> u64 {
-    60_000
-}
-
-fn default_roots_list_timeout_ms() -> u64 {
-    30_000
-}
-
-fn default_sampling_max_tokens() -> u64 {
-    1000
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PipelineBackendConfig {
@@ -606,8 +594,8 @@ pub struct PipelineBackendConfig {
 ///
 /// Two shapes share the `kind:` wire tag. The control-flow variants
 /// (`transform`, `plugin_transform`, `cel_gate`, the suspending
-/// elicitation / sampling / roots / gather steps, `log`, `progress`,
-/// `sql_tx`, `sql_await`) are gateway-owned and stay typed. Every other
+/// elicitation / gather steps, `progress`, `sql_tx`,
+/// `sql_await`) are gateway-owned and stay typed. Every other
 /// `kind:` value is a backend step: it names a loaded
 /// `BackendPlugin::kind()` directly and every sibling key flattens into
 /// [`PipelineBackendStepConfig::spec`], forwarded verbatim to the plugin
@@ -635,18 +623,12 @@ pub enum PipelineStepConfig {
     PluginTransform(PipelinePluginTransformStepConfig),
     CelGate(PipelineCelGateStepConfig),
     Elicitation(PipelineElicitationStepConfig),
-    Sampling(PipelineSamplingStepConfig),
-    RootsList(PipelineRootsListStepConfig),
     /// SEP-2322 multi-entry MRTR. Emits several server-to-client
-    /// input requests (elicitation / sampling / roots) in ONE
+    /// elicitation requests in ONE
     /// suspension and resumes once the client answers them together.
     /// Distinct from listing the individual suspending steps in
     /// sequence (which suspends/resumes one at a time).
     Gather(PipelineGatherStepConfig),
-    /// Emit a `notifications/message` to the caller through the
-    /// session's delivery bus, when the request's `_meta` log level
-    /// admits it. Non-suspending — pipeline continues immediately.
-    Log(PipelineLogStepConfig),
     /// Emit a `notifications/progress` to the caller through the
     /// session's delivery bus. Non-suspending. Skipped (silently)
     /// when the inbound request didn't include a progress token.
@@ -671,13 +653,40 @@ const CONTROL_STEP_KINDS: &[&str] = &[
     "plugin_transform",
     "cel_gate",
     "elicitation",
-    "sampling",
-    "roots_list",
     "gather",
-    "log",
     "progress",
     "sql_tx",
     "sql_await",
+];
+
+/// What to use instead of the MCP roots feature.
+const ROOTS_UNSUPPORTED: &str = "MCP 2026-07-28 deprecates roots (`roots/list`); pass the \
+     directories or URIs the tool works on as tool arguments";
+
+/// What to use instead of the MCP sampling feature.
+const SAMPLING_UNSUPPORTED: &str = "MCP 2026-07-28 deprecates sampling \
+     (`sampling/createMessage`); call the LLM provider through a backend step such as \
+     `anthropic_chat` or `openai_chat` (the `dev.mcpg.backend.llm.*` plugins)";
+
+/// Step kinds of MCP features the gateway does not serve, each with what
+/// to use instead. Refused by name, so such a step never falls through to
+/// a backend-plugin lookup.
+const UNSUPPORTED_STEP_KINDS: &[(&str, &str)] = &[
+    (
+        "log",
+        "MCP 2026-07-28 deprecates logging (`notifications/message`); report progress to \
+         the client with a `progress` step, and use the gateway's OpenTelemetry or stderr \
+         logging for operator logs",
+    ),
+    ("roots_list", ROOTS_UNSUPPORTED),
+    ("sampling", SAMPLING_UNSUPPORTED),
+];
+
+/// `gather` input kinds of MCP features the gateway does not serve, each
+/// with what to use instead.
+const UNSUPPORTED_GATHER_INPUT_KINDS: &[(&str, &str)] = &[
+    ("roots", ROOTS_UNSUPPORTED),
+    ("sampling", SAMPLING_UNSUPPORTED),
 ];
 
 impl PipelineStepConfig {
@@ -688,10 +697,7 @@ impl PipelineStepConfig {
             Self::PluginTransform(s) => &s.id,
             Self::CelGate(s) => &s.id,
             Self::Elicitation(s) => &s.id,
-            Self::Sampling(s) => &s.id,
-            Self::RootsList(s) => &s.id,
             Self::Gather(s) => &s.id,
-            Self::Log(s) => &s.id,
             Self::Progress(s) => &s.id,
             Self::SqlTx(s) => &s.id,
             Self::SqlAwait(s) => &s.id,
@@ -707,10 +713,7 @@ impl PipelineStepConfig {
             Self::PluginTransform(_) => "plugin_transform",
             Self::CelGate(_) => "cel_gate",
             Self::Elicitation(_) => "elicitation",
-            Self::Sampling(_) => "sampling",
-            Self::RootsList(_) => "roots_list",
             Self::Gather(_) => "gather",
-            Self::Log(_) => "log",
             Self::Progress(_) => "progress",
             Self::SqlTx(_) => "sql_tx",
             Self::SqlAwait(_) => "sql_await",
@@ -718,10 +721,7 @@ impl PipelineStepConfig {
     }
 
     pub fn is_suspending(&self) -> bool {
-        matches!(
-            self,
-            Self::Elicitation(_) | Self::Sampling(_) | Self::RootsList(_) | Self::Gather(_)
-        )
+        matches!(self, Self::Elicitation(_) | Self::Gather(_))
     }
 
     /// Build a backend step from a typed backend config by flattening it
@@ -755,10 +755,7 @@ impl PipelineStepConfig {
             | Self::PluginTransform(_)
             | Self::CelGate(_)
             | Self::Elicitation(_)
-            | Self::Sampling(_)
-            | Self::RootsList(_)
             | Self::Gather(_)
-            | Self::Log(_)
             | Self::Progress(_) => None,
         }
     }
@@ -780,6 +777,31 @@ impl<'de> Deserialize<'de> for PipelineStepConfig {
             None => return Err(D::Error::missing_field("kind")),
         };
 
+        if let Some((_, instead)) = UNSUPPORTED_STEP_KINDS
+            .iter()
+            .find(|(unsupported, _)| *unsupported == kind)
+        {
+            return Err(D::Error::custom(format!(
+                "pipeline step kind `{kind}` is not supported: {instead}"
+            )));
+        }
+
+        if kind == "gather"
+            && let Some(serde_json::Value::Array(inputs)) = map.get("inputs")
+        {
+            for input in inputs {
+                let input_kind = input.get("kind").and_then(serde_json::Value::as_str);
+                if let Some((unsupported, instead)) = UNSUPPORTED_GATHER_INPUT_KINDS
+                    .iter()
+                    .find(|(unsupported, _)| Some(*unsupported) == input_kind)
+                {
+                    return Err(D::Error::custom(format!(
+                        "gather input kind `{unsupported}` is not supported: {instead}"
+                    )));
+                }
+            }
+        }
+
         if CONTROL_STEP_KINDS.contains(&kind.as_str()) {
             // Control-flow step: route the whole object into the matching
             // typed variant. Re-tag through the derived serde so each
@@ -798,10 +820,7 @@ impl<'de> Deserialize<'de> for PipelineStepConfig {
                 "plugin_transform" => typed!(PluginTransform),
                 "cel_gate" => typed!(CelGate),
                 "elicitation" => typed!(Elicitation),
-                "sampling" => typed!(Sampling),
-                "roots_list" => typed!(RootsList),
                 "gather" => typed!(Gather),
-                "log" => typed!(Log),
                 "progress" => typed!(Progress),
                 "sql_tx" => typed!(SqlTx),
                 "sql_await" => typed!(SqlAwait),
@@ -870,10 +889,7 @@ impl Serialize for PipelineStepConfig {
             Self::PluginTransform(s) => serde_json::to_value(s),
             Self::CelGate(s) => serde_json::to_value(s),
             Self::Elicitation(s) => serde_json::to_value(s),
-            Self::Sampling(s) => serde_json::to_value(s),
-            Self::RootsList(s) => serde_json::to_value(s),
             Self::Gather(s) => serde_json::to_value(s),
-            Self::Log(s) => serde_json::to_value(s),
             Self::Progress(s) => serde_json::to_value(s),
             Self::SqlTx(s) => serde_json::to_value(s),
             Self::SqlAwait(s) => serde_json::to_value(s),
@@ -1072,71 +1088,6 @@ pub struct PipelineElicitationStepConfig {
     pub skip_if_unsupported: bool,
 }
 
-// Eq dropped: temperature is an f64.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
-pub struct PipelineSamplingStepConfig {
-    pub id: String,
-    pub messages: Vec<SamplingMessageConfig>,
-    #[serde(default = "default_sampling_max_tokens")]
-    pub max_tokens: u64,
-    #[serde(default = "default_sampling_timeout_ms")]
-    pub timeout_ms: u64,
-    #[serde(default)]
-    pub system_prompt: Option<String>,
-    /// Emission gated on the client advertising `sampling.context`.
-    /// Typed enum — unknown values fail config load.
-    #[serde(default)]
-    pub include_context: Option<crate::protocol::SamplingIncludeContext>,
-    #[serde(default)]
-    pub temperature: Option<f64>,
-    #[serde(default)]
-    pub stop_sequences: Option<Vec<String>>,
-    #[serde(default)]
-    pub model_preferences: Option<serde_json::Value>,
-    /// MCP `Tool` objects the model may call, each with a `name` and an
-    /// `inputSchema` of `type: object`. Emission gated on the client
-    /// advertising `sampling.tools`.
-    #[serde(default)]
-    pub tools: Option<Vec<serde_json::Value>>,
-    /// `{ mode: auto | required | none }`. Emission gated on the client
-    /// advertising `sampling.tools`.
-    #[serde(default)]
-    pub tool_choice: Option<crate::protocol::SamplingToolChoice>,
-    #[serde(default)]
-    pub meta: Option<serde_json::Value>,
-    #[serde(default)]
-    pub metadata: Option<serde_json::Value>,
-    /// See [`PipelineElicitationStepConfig::correlation_token`].
-    #[serde(default)]
-    pub correlation_token: Option<String>,
-    /// See [`PipelineElicitationStepConfig::skip_if_unsupported`].
-    #[serde(default)]
-    pub skip_if_unsupported: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
-pub struct SamplingMessageConfig {
-    /// `user` or `assistant`.
-    pub role: crate::protocol::SamplingRole,
-    pub content: String,
-}
-
-/// Pipeline step that sends `roots/list` to the client and suspends
-/// until the client responds with its root URIs. The result is stored
-/// in the pipeline context as `steps.<id>.output.roots`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
-pub struct PipelineRootsListStepConfig {
-    pub id: String,
-    #[serde(default = "default_roots_list_timeout_ms")]
-    pub timeout_ms: u64,
-    /// See [`PipelineElicitationStepConfig::correlation_token`].
-    #[serde(default)]
-    pub correlation_token: Option<String>,
-    /// See [`PipelineElicitationStepConfig::skip_if_unsupported`].
-    #[serde(default)]
-    pub skip_if_unsupported: bool,
-}
-
 /// SEP-2322 multi-entry MRTR step. Emits every entry in `inputs` as a
 /// distinct server-to-client request inside ONE `InputRequiredResult`
 /// suspension; the pipeline resumes once the client returns all of
@@ -1171,17 +1122,6 @@ pub enum GatherInputConfig {
         #[serde(default)]
         requested_schema: Option<serde_json::Value>,
     },
-    Sampling {
-        correlation_token: String,
-        messages: Vec<SamplingMessageConfig>,
-        #[serde(default = "default_sampling_max_tokens")]
-        max_tokens: u64,
-        #[serde(default)]
-        system_prompt: Option<String>,
-    },
-    Roots {
-        correlation_token: String,
-    },
 }
 
 impl GatherInputConfig {
@@ -1191,47 +1131,9 @@ impl GatherInputConfig {
         match self {
             Self::Elicitation {
                 correlation_token, ..
-            }
-            | Self::Sampling {
-                correlation_token, ..
-            }
-            | Self::Roots {
-                correlation_token, ..
             } => correlation_token,
         }
     }
-}
-
-/// Pipeline step that publishes a `notifications/message` to the
-/// session's delivery bus. Non-suspending — execution continues to
-/// the next step immediately after the notification is queued.
-///
-/// Used by tools that surface structured log output to the client
-/// during long-running work (e.g., LLM streaming progress, batch
-/// pipelines reporting per-batch status, conformance test fixtures
-/// for SEP-2575 `tools-call-with-logging`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
-pub struct PipelineLogStepConfig {
-    pub id: String,
-    /// Severity level. Accepted values follow the MCP logging
-    /// vocabulary: `debug` / `info` / `notice` / `warning` /
-    /// `error` / `critical` / `alert` / `emergency`.
-    #[serde(default = "default_log_level")]
-    pub level: String,
-    /// Optional logger name. Surfaces on
-    /// `notifications/message.params.logger` so clients can
-    /// route by component. When unset, MCPG emits the binding
-    /// name as a sensible default.
-    #[serde(default)]
-    pub logger: Option<String>,
-    /// The message payload. Free-form — the spec lets servers ship
-    /// strings, structured maps, or anything else. Typically a
-    /// string description of what's happening.
-    pub data: serde_json::Value,
-}
-
-fn default_log_level() -> String {
-    "info".to_owned()
 }
 
 /// Pipeline step that publishes a `notifications/progress` to the
@@ -1239,7 +1141,7 @@ fn default_log_level() -> String {
 /// the next step immediately after the notification is queued.
 ///
 /// The progress token is read from the inbound request's
-/// `_meta.io.modelcontextprotocol/progressToken`. When the caller
+/// `_meta.progressToken`. When the caller
 /// didn't supply one, the step skips emission (silently — no progress
 /// token means the client didn't ask for streaming progress).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
