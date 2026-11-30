@@ -172,11 +172,12 @@ pub(crate) async fn dispatch(
     let materialized =
         ephemeral && continuation && runtime.materialize_ephemeral_session(session_id);
     // The progress and log notifications a `tools/call` emitted precede its
-    // terminal result. An `input_required` or `task` result is a control
-    // result, not the tool's output, so its notifications stay pending.
+    // terminal result, and relate to this request only. The request is over
+    // after this response, so what an `input_required` or `task` result
+    // leaves buffered is dropped: no later request may receive it.
+    let pending = runtime.take_pending_deliveries(session_id, ctx.request_id.as_str());
     let notifications = if tools_call && terminal {
-        runtime
-            .take_pending_deliveries(session_id)
+        pending
             .into_iter()
             .map(|delivery| delivery.jsonrpc_message)
             .collect()

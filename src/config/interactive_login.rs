@@ -838,7 +838,11 @@ impl Default for IdpSessionsConfig {
 /// included. A registration is kept sealed like every sign-in record and
 /// removed after `client_ttl_secs` without use; the client is then
 /// unknown, and a grant of it is revoked when the client next presents
-/// one of that grant's tokens at the token or revocation endpoint.
+/// one of that grant's tokens at the token or revocation endpoint. MCP
+/// `2026-07-28` deprecates Dynamic Client Registration in favour of Client
+/// ID Metadata Documents: when enabled, the gateway warns at config load,
+/// and counts each registration in
+/// `mcpg_deprecated_feature_used_total{feature="dynamic_client_registration"}`.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DynamicClientRegistrationConfig {

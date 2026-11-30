@@ -7,9 +7,9 @@
 //!    contract: `Mcp-Method` is required and must equal the body method;
 //!    `Mcp-Name` is required (and body-validated) for `tools/call` /
 //!    `prompts/get` / `resources/read` and for the `events/*` methods that
-//!    name an event type; recognized `Mcp-Param-{Name}` headers are
-//!    body-validated (on `events/*` by the events core, against the event
-//!    type's annotations). Header values use the `=?base64?…?=`
+//!    name an event type; `Mcp-Param-{Name}` headers are recognized only on
+//!    `tools/call` and `events/*`, where the runtime validates them against
+//!    the tool's or event type's annotations. Header values use the `=?base64?…?=`
 //!    sentinel for non-ASCII. Methods MCP `2026-07-28` does not define
 //!    answer HTTP 404 + `-32601` here.
 //! 3. [`Handler::long_lived_stream_plan`] — a `subscriptions/listen` or
@@ -50,7 +50,7 @@ use crate::protocol::v_2026_07_28::wire::request_meta::{
 use crate::protocol::v_2026_07_28::wire::routing::map_client_message_to_operation;
 use crate::protocol::v_2026_07_28::wire::{
     METHOD_HEADER, PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION, header_mismatch,
-    name_source_field, param_headers, validate_name_header, validate_param_headers,
+    name_source_field, param_headers, validate_name_header,
 };
 use crate::runtime::shared_services::SharedServices;
 use crate::runtime::{GatewayRuntime, RequestContext};
@@ -123,8 +123,10 @@ impl Handler {
     ///   `events/subscribe` / `events/unsubscribe` (mirrors
     ///   `params.name`, the event name), and MUST equal the body value
     ///   after sentinel decode.
-    /// - Any recognized `Mcp-Param-{Name}` header MUST equal the body
-    ///   value at `params.arguments.{name}` after sentinel decode.
+    /// - On `tools/call` and the `events/*` methods, `Mcp-Param-{Name}`
+    ///   headers are shape-checked here and validated against the
+    ///   `x-mcp-header` annotations by the runtime. Other methods ignore
+    ///   them.
     ///
     /// Any mismatch / missing-required / malformed header is rejected
     /// with HTTP 400 + the MCP-reserved `HeaderMismatch` code
@@ -150,11 +152,9 @@ impl Handler {
             return Err(undefined_method_rejection(body_method, body_id));
         }
 
-        // SEP-2575 `_meta` shape. `server/discover` requests MUST carry
-        // `params._meta.io.modelcontextprotocol/{protocolVersion,
-        // clientInfo, clientCapabilities}`. Other methods don't carry
-        // this strict requirement (clients routinely call `tools/list`
-        // etc. with minimal params).
+        // `server/discover` requires the per-request `_meta` fields whatever
+        // `server.enforce_request_meta` says; dispatch checks the other
+        // methods.
         if body_id.is_some()
             && body_method == "server/discover"
             && let Some(missing) = missing_request_meta_key(body)
@@ -249,20 +249,14 @@ impl Handler {
                 validate_name_header(headers, body, source_field, body_id.clone())?;
             }
 
+            // The `x-mcp-header` annotations of the tool's or event type's
+            // `inputSchema` decide which `Mcp-Param-{Name}` headers the
+            // request needs; the runtime checks them against its catalog.
+            // Here only their shape is checked. No other method defines a
+            // `Mcp-Param-{Name}` header, so on those methods every such
+            // header is unrecognized and ignored.
             if events_name_field.is_some() || body_method == "tools/call" {
-                // The `x-mcp-header` annotations of the tool's or event
-                // type's `inputSchema` decide which `Mcp-Param-{Name}`
-                // headers the request needs; the runtime checks them
-                // against its catalog. Here only their shape is checked.
                 param_headers(headers, body_id.clone())?;
-            } else {
-                // SEP-2243 `x-mcp-header` param→header promotion. Any
-                // recognized `Mcp-Param-{Name}` header MUST, after sentinel
-                // decode, match the value carried at the corresponding
-                // `params.arguments.{name}` position in the body. The
-                // gateway routes/executes on the body, so a header that
-                // disagrees with the body is a routing-vs-execution split.
-                validate_param_headers(headers, body, body_id.clone())?;
             }
         }
         Ok(())
@@ -669,10 +663,7 @@ mod tests {
 
         // ── SEP-2243 + 2575 per-request `_meta` namespace keys.
         assert_eq!(wire::meta::META_NAMESPACE, "io.modelcontextprotocol");
-        assert_eq!(
-            wire::meta::META_KEY_TRACEPARENT,
-            "io.modelcontextprotocol/traceparent"
-        );
+        assert_eq!(wire::meta::META_KEY_TRACEPARENT, "traceparent");
         assert_eq!(
             wire::meta::META_KEY_PROGRESS_TOKEN,
             "io.modelcontextprotocol/progressToken"
@@ -1116,6 +1107,23 @@ mod tests {
         headers.insert(NAME_HEADER, "execute_sql".parse().unwrap());
         headers.insert("mcp-param-region", "us-west1".parse().unwrap());
         let body = tools_call_body("execute_sql");
+        assert!(h.validate_transport_headers(&headers, &body).is_ok());
+    }
+
+    /// A method that defines no `Mcp-Param-*` header ignores one, even a
+    /// malformed one or one the body does not carry.
+    #[test]
+    fn unrecognized_param_headers_are_ignored() {
+        let h = Handler::new();
+        let mut headers = HeaderMap::new();
+        headers.insert(METHOD_HEADER, "prompts/get".parse().unwrap());
+        headers.insert(NAME_HEADER, "greet".parse().unwrap());
+        headers.insert("mcp-param-region", "eu-west1".parse().unwrap());
+        headers.insert("mcp-param-broken", "=?base64?!!?=".parse().unwrap());
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "prompts/get",
+            "params": { "name": "greet", "arguments": { "region": "us-east1" } }
+        });
         assert!(h.validate_transport_headers(&headers, &body).is_ok());
     }
 

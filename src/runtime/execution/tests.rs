@@ -1416,11 +1416,20 @@ fn requested_schema_accepts_primitives() {
             "name": {"type": "string"},
             "age":  {"type": "integer"},
             "ok":   {"type": "boolean"},
-            "kind": {"enum": ["a","b","c"]},
-            "opt":  {"type": ["string","null"]}
+            "kind": {"type": "string", "enum": ["a","b","c"]}
         }
     });
     super::validate_elicitation_requested_schema(Some(&s)).unwrap();
+}
+
+/// SEP-1330: a type union is not a primitive schema definition.
+#[test]
+fn requested_schema_rejects_type_union() {
+    let s = serde_json::json!({
+        "type": "object",
+        "properties": {"opt": {"type": ["string","null"]}}
+    });
+    assert!(super::validate_elicitation_requested_schema(Some(&s)).is_err());
 }
 
 /// SEP-1330: nested objects rejected.
@@ -1431,7 +1440,7 @@ fn requested_schema_rejects_nested_object() {
         "properties": {"addr": {"type": "object"}}
     });
     let err = super::validate_elicitation_requested_schema(Some(&s)).unwrap_err();
-    assert!(err.contains("not a primitive"), "got: {err}");
+    assert!(err.contains("not allowed"), "got: {err}");
 }
 
 /// SEP-1330: arrays rejected.
@@ -2101,6 +2110,7 @@ fn emit(bus: &Arc<RecordingDeliveryBus>, level: &str, floor: Option<LogLevel>) {
         Some(&dyn_bus),
         None,
         "sess-1",
+        "req-1",
         level,
         Some("test"),
         &serde_json::json!("hello"),

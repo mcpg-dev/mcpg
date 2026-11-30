@@ -362,10 +362,18 @@ pub(crate) async fn oauth_protected_resource_handler(
         auth_servers = derive_authorization_servers(&config.governance.access);
     }
     let host = super::request_host(&headers, config.gateway.server.trust_proxy_ip);
+    // A refresh token is the client's concern, not the resource's, so the
+    // resource does not list `offline_access`.
+    let scopes_supported: Vec<&str> = rm
+        .scopes_supported
+        .iter()
+        .map(String::as_str)
+        .filter(|scope| *scope != super::response::OFFLINE_ACCESS_SCOPE)
+        .collect();
     let mut document = serde_json::json!({
         "resource": rm.resource_for_host(host.as_deref()),
         "authorization_servers": auth_servers,
-        "scopes_supported": rm.scopes_supported,
+        "scopes_supported": scopes_supported,
         "bearer_methods_supported": rm.bearer_methods_supported,
     });
     // RFC 9728 §2: while the embedded authorization server binds tokens,
@@ -548,7 +556,11 @@ pub(crate) fn server_card(
     if let Some(title) = card_text(identity.title.as_deref()) {
         card["title"] = serde_json::json!(title);
     }
-    if let Some(website) = identity.website_url.as_deref().filter(|u| is_web_url(u)) {
+    if let Some(website) = identity
+        .website_url
+        .as_deref()
+        .filter(|u| crate::config::backend::is_web_url(u))
+    {
         card["websiteUrl"] = serde_json::json!(website);
     }
     let icons: Vec<serde_json::Value> = identity
@@ -563,35 +575,10 @@ pub(crate) fn server_card(
     Some(card)
 }
 
-/// An absolute `http` or `https` URL.
-fn is_web_url(text: &str) -> bool {
-    url::Url::parse(text).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
-}
-
-/// `icon` as a Server Card `Icon`; `None` when the card schema refuses it:
-/// a `src` that is not a web URL or a `data:` URI, a size that is not `WxH`
-/// or `any`, or a theme other than `dark` or `light`.
+/// `icon` as a Server Card `Icon`; `None` when the card schema refuses it
+/// ([`crate::config::BackendIconConfig::problem`]).
 fn card_icon(icon: &crate::config::BackendIconConfig) -> Option<serde_json::Value> {
-    if !(is_web_url(&icon.src) || icon.src.starts_with("data:")) {
-        return None;
-    }
-    let size_ok = |s: &String| {
-        s == "any"
-            || s.split_once('x').is_some_and(|(w, h)| {
-                !w.is_empty()
-                    && !h.is_empty()
-                    && w.bytes().all(|b| b.is_ascii_digit())
-                    && h.bytes().all(|b| b.is_ascii_digit())
-            })
-    };
-    if icon.sizes.iter().flatten().any(|s| !size_ok(s)) {
-        return None;
-    }
-    if icon
-        .theme
-        .as_deref()
-        .is_some_and(|t| t != "dark" && t != "light")
-    {
+    if icon.problem().is_some() {
         return None;
     }
     let mut out = serde_json::json!({ "src": icon.src });

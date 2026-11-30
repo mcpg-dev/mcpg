@@ -166,7 +166,7 @@
         },
         "require_authentication": {
           "default": false,
-          "description": "Refuse every MCP request (`POST`, `GET` and `DELETE` on the MCP path, every JSON-RPC method including `server/discover` and `*/list`) from a caller below `verified` with HTTP 401 and the `WWW-Authenticate: Bearer resource_metadata=\"…\"` challenge. An OAuth or EMA client that authenticates only after a 401 starts its flow from that challenge; with this off, an anonymous `server/discover` succeeds and such a client never authenticates. A request whose `Origin` is not allowed is still refused with 403 first. Only the MCP path is covered: the well-known metadata, the embedded authorization server's `/oauth/*` endpoints (`token`, `jwks`, `revoke`, `register`, `authorize`, `consent`, `callback`, `connect`), the AAuth resource endpoints, health, readiness, metrics, `/runtime`, `/v0.1/servers`, the `/webhooks/*` callbacks and the plugin HTTP routes (`/plugins/{id}/{entity}` and override paths) stay open to anonymous callers, each gated as it is without this key. Needs at least one verifier: `jwks`, `oidc_oauth`, `authorization_server`, an `identity_provider` plugin, or a transport plugin in `gateway.server.transports` that attests callers (such as `dev.mcpg.transport.tailscale`).",
+          "description": "Refuse every MCP request (`POST`, `GET` and `DELETE` on the MCP path, every JSON-RPC method including `server/discover` and `*/list`) from a caller below `verified` with HTTP 401 and the `WWW-Authenticate: Bearer resource_metadata=\"…\"` challenge; without `resource_metadata` the challenge names no pointer, and an OAuth verifier draws a warning at config load. An OAuth or EMA client that authenticates only after a 401 starts its flow from that challenge; with this off, an anonymous `server/discover` succeeds and such a client never authenticates. A request whose `Origin` is not allowed is still refused with 403 first. Only the MCP path is covered: the well-known metadata, the embedded authorization server's `/oauth/*` endpoints (`token`, `jwks`, `revoke`, `register`, `authorize`, `consent`, `callback`, `connect`), the AAuth resource endpoints, health, readiness, metrics, `/runtime`, `/v0.1/servers`, the `/webhooks/*` callbacks and the plugin HTTP routes (`/plugins/{id}/{entity}` and override paths) stay open to anonymous callers, each gated as it is without this key. Needs at least one verifier: `jwks`, `oidc_oauth`, `authorization_server`, an `identity_provider` plugin, or a transport plugin in `gateway.server.transports` that attests callers (such as `dev.mcpg.transport.tailscale`).",
           "type": "boolean"
         },
         "resource_metadata": {
@@ -1965,7 +1965,7 @@
         },
         "allowed_hosts": {
           "default": [],
-          "description": "Hosts whose `https://` `client_id` URLs are accepted without a `clients[]` entry (an exact host, or a parent domain of it). The gateway fetches such a document with no redirects and at most 5 KiB, requires its `client_id` to equal the URL exactly, and reads `token_endpoint_auth_method` from it: `none`, or `private_key_jwt` with the document's `jwks` or `jwks_uri`, whose host must also be listed here. Without the member, a document that publishes keys is `private_key_jwt` and one that publishes none is `none`. A shared-secret method is refused. While `dpop.enabled`, a document's `dpop_bound_access_tokens` (RFC 9449 §5.2) is read: any value but `false` requires a DPoP proof on every token request of the client. The `client_id` URL must be in canonical form (lower-case host, no default port, no dot segments). A document is reused for its `Cache-Control: max-age`, kept between 60 seconds and 24 hours (5 minutes without one). A `clients[]` entry with the same `client_id` takes precedence, and its document is never fetched. Empty = registered clients only.",
+          "description": "Hosts whose `https://` `client_id` URLs are accepted without a `clients[]` entry (an exact host, or a parent domain of it). The gateway fetches such a document with no redirects and at most 5 KiB, needs `200 OK`, requires its `client_id` to equal the URL exactly, and reads `token_endpoint_auth_methods_supported` (else `token_endpoint_auth_method`, which must then be in the list when both are set) from it: `private_key_jwt` when listed, with the document's `jwks` or `jwks_uri`, whose host must also be listed here; else `none`. Without either member the client is `none`. A shared-secret method, or no method the gateway supports, is refused. Of `grant_types` and `response_types` only the values the gateway supports count, and a document that lists none of them is refused; a listed `grant_types` without `urn:ietf:params:oauth:grant-type:jwt-bearer` redeems no ID-JAG. While `dpop.enabled`, a document's `dpop_bound_access_tokens` (RFC 9449 §5.2) is read: any value but `false` requires a DPoP proof on every token request of the client. The `client_id` URL must be in canonical form (lower-case host, no default port, no dot segments). A document is reused for its `Cache-Control: max-age`, kept between 60 seconds and 24 hours (5 minutes without one). A `clients[]` entry with the same `client_id` takes precedence, and its document is never fetched. Empty = registered clients only.",
           "items": {
             "type": "string"
           },
@@ -2955,7 +2955,7 @@
     },
     "DynamicClientRegistrationConfig": {
       "additionalProperties": false,
-      "description": "Dynamic client registration (`interactive.dynamic_client_registration`, RFC 7591) at `POST /oauth/register`, for MCP clients that have neither a `clients[]` entry nor a Client ID Metadata Document. A registered client is public (`token_endpoint_auth_method: none`, PKCE), may use only `authorization_code` and, when it registers it, `refresh_token`, never redeems ID-JAGs, always sees the consent page (an approval is never remembered), and never satisfies a non-empty `trusted_idps[].allowed_clients`. What a client registers is its own claim (RFC 7591 §5): the gateway keeps its redirect URIs, grant types, `client_name` (shown on the consent page as unverified), `application_type` and, while `dpop.enabled`, `dpop_bound_access_tokens` (RFC 9449 §5.2), and ignores every other member, logos and URLs included. A registration is kept sealed like every sign-in record and removed after `client_ttl_secs` without use; the client is then unknown, and a grant of it is revoked when the client next presents one of that grant's tokens at the token or revocation endpoint.",
+      "description": "Dynamic client registration (`interactive.dynamic_client_registration`, RFC 7591) at `POST /oauth/register`, for MCP clients that have neither a `clients[]` entry nor a Client ID Metadata Document. A registered client is public (`token_endpoint_auth_method: none`, PKCE), may use only `authorization_code` and, when it registers it, `refresh_token`, never redeems ID-JAGs, always sees the consent page (an approval is never remembered), and never satisfies a non-empty `trusted_idps[].allowed_clients`. What a client registers is its own claim (RFC 7591 §5): the gateway keeps its redirect URIs, grant types, `client_name` (shown on the consent page as unverified), `application_type` and, while `dpop.enabled`, `dpop_bound_access_tokens` (RFC 9449 §5.2), and ignores every other member, logos and URLs included. A registration is kept sealed like every sign-in record and removed after `client_ttl_secs` without use; the client is then unknown, and a grant of it is revoked when the client next presents one of that grant's tokens at the token or revocation endpoint. MCP `2026-07-28` deprecates Dynamic Client Registration in favour of Client ID Metadata Documents: when enabled, the gateway warns at config load, and counts each registration in `mcpg_deprecated_feature_used_total{feature=\"dynamic_client_registration\"}`.",
       "properties": {
         "allow_open": {
           "default": false,
@@ -4527,7 +4527,7 @@
             "anonymous_rate_limit_per_min": 600,
             "bind_address": "127.0.0.1:8787",
             "completion_rate_limit_per_sec": null,
-            "enforce_request_meta": false,
+            "enforce_request_meta": true,
             "extra_resource_uri_schemes": [],
             "health_check": {
               "degraded_latency_threshold_ms": 1000,
@@ -6429,7 +6429,7 @@
         },
         "authorization_servers": {
           "default": [],
-          "description": "Authorization server issuer URLs published in the metadata. When empty, derived from the configured verifiers: the `authorization_server` issuer first, then the `oidc_oauth` provider issuers, then `jwks.issuer`; with interactive sign-in (a `trusted_idps[].login` entry) the `authorization_server` issuer alone, since a client signs in at the first one listed. An explicit list is published as written, so with `authorization_server` it must name that issuer exactly as configured there, a trailing `/` included, or EMA clients cannot discover it.",
+          "description": "Authorization server issuer URLs published in the metadata. When empty, derived from the configured verifiers: the `authorization_server` issuer first, then the `oidc_oauth` provider issuers, then `jwks.issuer`; with interactive sign-in (a `trusted_idps[].login` entry) the `authorization_server` issuer alone, since a client signs in at the first one listed. An explicit list is published as written, so with `authorization_server` it must name that issuer exactly as configured there, a trailing `/` included, or EMA clients cannot discover it. A list that is empty and derives nothing warns at config load: an MCP client needs at least one entry.",
           "items": {
             "type": "string"
           },
@@ -6451,7 +6451,7 @@
         },
         "scopes_supported": {
           "default": [],
-          "description": "Scopes supported by this resource. Also sent as the `scope` parameter of the `WWW-Authenticate` challenge on an unauthenticated 401, as the scopes a client requests first; one that is not an RFC 6749 scope token (a space, `\"`, `\\`, a control or non-ASCII character) is left out of the challenge.",
+          "description": "Scopes supported by this resource. Also sent as the `scope` parameter of the `WWW-Authenticate` challenge on an unauthenticated 401, as the scopes a client requests first; one that is not an RFC 6749 scope token (a space, `\"`, `\\`, a control or non-ASCII character) is left out of the challenge. `offline_access` is left out of both the metadata and the challenge, with a warning at config load: a refresh token is no requirement of the resource.",
           "items": {
             "type": "string"
           },
@@ -8355,8 +8355,8 @@
           "description": "Cross-origin access for browser clients. Unset (the default) means the gateway answers no preflight, so a browser cannot call it directly at all — `allowed_origins` alone is the DNS-rebinding guard, which checks the `Origin` of requests that arrive rather than granting a browser permission to send them. A page must then reach the gateway through a same-origin proxy.\n\nSet this to let listed origins call the gateway from a page. Every origin here must also be admitted by `allowed_origins`: the guard runs first, and a CORS grant for an origin the guard refuses would be a permission the browser is given and the gateway then denies. Config validation refuses that combination rather than serving it."
         },
         "enforce_request_meta": {
-          "default": false,
-          "description": "Enforce the SEP-2575 per-request `_meta` identity triple (`io.modelcontextprotocol/{protocolVersion, clientInfo, clientCapabilities}`) on EVERY id-bearing request, not just `server/discover`. When false (the default), only `server/discover` requires the triple and other methods may carry minimal `_meta`. Opt-in so clients that send only the protocol version are served until they adopt the triple.",
+          "default": true,
+          "description": "Require the per-request `_meta` fields (`io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`) on every id-bearing request. A request without them is refused with `-32602` and HTTP `400`, as MCP `2026-07-28` requires. Set `false` only to serve non-conformant clients that omit them; `server/discover` requires them either way.",
           "type": "boolean"
         },
         "extra_resource_uri_schemes": {
@@ -10799,7 +10799,7 @@
           "anonymous_rate_limit_per_min": 600,
           "bind_address": "127.0.0.1:8787",
           "completion_rate_limit_per_sec": null,
-          "enforce_request_meta": false,
+          "enforce_request_meta": true,
           "extra_resource_uri_schemes": [],
           "health_check": {
             "degraded_latency_threshold_ms": 1000,

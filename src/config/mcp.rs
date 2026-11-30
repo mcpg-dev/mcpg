@@ -238,7 +238,8 @@ impl McpConfig {
         self.list_page_size.unwrap_or(DEFAULT_LIST_PAGE_SIZE)
     }
 
-    /// Refuse a blank server name and instructions above
+    /// Refuse a blank server name, an icon or website the MCP
+    /// `Implementation` schema refuses, and instructions above
     /// [`MAX_INSTRUCTIONS_BYTES`].
     fn validate_identity(&self) -> Result<()> {
         if self
@@ -248,6 +249,18 @@ impl McpConfig {
             .is_some_and(|name| name.trim().is_empty())
         {
             anyhow::bail!("mcp.server_info.name must not be blank");
+        }
+        for (i, icon) in self.server_info.icons.iter().flatten().enumerate() {
+            if let Some(problem) = icon.problem() {
+                anyhow::bail!("mcp.server_info.icons[{i}]: {problem}");
+            }
+        }
+        if let Some(website) = &self.server_info.website_url
+            && !crate::config::backend::is_web_url(website)
+        {
+            anyhow::bail!(
+                "mcp.server_info.website_url '{website}' must be an absolute http(s) URL"
+            );
         }
         if let Some(instructions) = &self.instructions
             && instructions.len() > MAX_INSTRUCTIONS_BYTES
@@ -516,6 +529,52 @@ mod tests {
         };
         let err = blank.validate().unwrap_err().to_string();
         assert!(err.contains("mcp.server_info.name"), "{err}");
+
+        let icon = |src: &str, sizes: Option<Vec<&str>>, theme: Option<&str>| {
+            crate::config::BackendIconConfig {
+                src: src.to_owned(),
+                mime_type: None,
+                sizes: sizes.map(|s| s.into_iter().map(str::to_owned).collect()),
+                theme: theme.map(str::to_owned),
+            }
+        };
+        for (icons, website) in [
+            (vec![icon("javascript:alert(1)", None, None)], None),
+            (
+                vec![icon("https://x.example/i.png", Some(vec!["big"]), None)],
+                None,
+            ),
+            (
+                vec![icon("https://x.example/i.png", None, Some("blue"))],
+                None,
+            ),
+            (vec![], Some("javascript:alert(1)")),
+            (vec![], Some("/about")),
+        ] {
+            let cfg = McpConfig {
+                server_info: McpServerInfoConfig {
+                    icons: Some(icons),
+                    website_url: website.map(str::to_owned),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains("mcp.server_info."), "{err}");
+        }
+        let good = McpConfig {
+            server_info: McpServerInfoConfig {
+                icons: Some(vec![icon(
+                    "data:image/png;base64,AA==",
+                    Some(vec!["48x48", "any"]),
+                    Some("dark"),
+                )]),
+                website_url: Some("https://example.com".to_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        good.validate().expect("a valid icon and website pass");
 
         let long = McpConfig {
             instructions: Some("x".repeat(MAX_INSTRUCTIONS_BYTES + 1)),

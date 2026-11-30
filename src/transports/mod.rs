@@ -51,14 +51,20 @@ pub(crate) async fn http_request_context(
 
 use serde::{Deserialize, Serialize};
 
-/// W3C Trace Context (traceparent + tracestate) extracted from inbound requests.
-/// See <https://www.w3.org/TR/trace-context/>
+/// W3C Trace Context (traceparent + tracestate) and W3C Baggage extracted
+/// from inbound requests. See <https://www.w3.org/TR/trace-context/> and
+/// <https://www.w3.org/TR/baggage/>.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TraceContext {
     /// Full `traceparent` header value, e.g. `00-<trace_id>-<parent_id>-<flags>`
     pub traceparent: String,
-    /// Optional `tracestate` header value (vendor-specific key-value pairs)
+    /// Optional `tracestate` value (vendor-specific key-value pairs). An
+    /// invalid one is dropped, never forwarded.
     pub tracestate: Option<String>,
+    /// Optional `baggage` value (application key-value pairs). An invalid
+    /// one is dropped, never forwarded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baggage: Option<String>,
     /// Parsed 16-byte trace ID (hex-encoded, 32 chars)
     pub trace_id: String,
     /// Parsed 8-byte parent span ID (hex-encoded, 16 chars)
@@ -83,8 +89,11 @@ impl TraceContext {
         let parent_span_id = parts[2];
         let flags_str = parts[3];
 
-        // Version must be 2 hex chars
-        if version.len() != 2 || !version.chars().all(|c| c.is_ascii_hexdigit()) {
+        // Version must be 2 hex chars; `ff` is forbidden.
+        if version.len() != 2
+            || !version.chars().all(|c| c.is_ascii_hexdigit())
+            || version.eq_ignore_ascii_case("ff")
+        {
             return None;
         }
         // trace-id: 32 hex chars, must not be all zeros
@@ -115,12 +124,36 @@ impl TraceContext {
         Some(Self {
             traceparent: traceparent.to_owned(),
             tracestate: tracestate
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty()),
+                .map(str::trim)
+                .filter(|s| valid_tracestate(s))
+                .map(str::to_owned),
+            baggage: None,
             trace_id: trace_id.to_lowercase(),
             parent_span_id: parent_span_id.to_lowercase(),
             trace_flags,
         })
+    }
+
+    /// Attach a W3C `baggage` value; an invalid one is dropped.
+    pub fn with_baggage(mut self, baggage: Option<&str>) -> Self {
+        self.baggage = baggage
+            .map(str::trim)
+            .filter(|s| valid_baggage(s))
+            .map(str::to_owned);
+        self
+    }
+
+    /// The W3C propagation headers for an outbound call: a child
+    /// `traceparent`, then `tracestate` and `baggage` when present.
+    pub fn propagation_headers(&self) -> Vec<(&'static str, String)> {
+        let mut headers = vec![("traceparent", self.child_traceparent())];
+        if let Some(tracestate) = &self.tracestate {
+            headers.push(("tracestate", tracestate.clone()));
+        }
+        if let Some(baggage) = &self.baggage {
+            headers.push(("baggage", baggage.clone()));
+        }
+        headers
     }
 
     /// Generate a new `traceparent` header for a child span.
@@ -133,34 +166,27 @@ impl TraceContext {
         )
     }
 
-    /// (SEP-414): render this trace context as a `_meta` object
-    /// suitable for inclusion on outbound JSON-RPC params. Draft SEP;
-    /// the field names are `traceparent` (child span derived from this
-    /// context) and optional `tracestate`, kept at the top level of
-    /// `_meta` as the SEP currently proposes.
+    /// Render this trace context as the unprefixed `_meta` keys of an
+    /// outbound JSON-RPC request: `traceparent` (a child span of this
+    /// context), and `tracestate` and `baggage` when present.
     pub fn to_meta_object(&self) -> serde_json::Value {
-        let mut map = serde_json::Map::new();
-        map.insert(
-            "traceparent".to_owned(),
-            serde_json::Value::String(self.child_traceparent()),
-        );
-        if let Some(ref ts) = self.tracestate {
-            map.insert(
-                "tracestate".to_owned(),
-                serde_json::Value::String(ts.clone()),
-            );
-        }
-        serde_json::Value::Object(map)
+        serde_json::Value::Object(
+            self.propagation_headers()
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), serde_json::Value::String(value)))
+                .collect(),
+        )
     }
 
-    /// (SEP-414): attempt to parse a TraceContext out of an
-    /// inbound `params._meta` object. Returns `None` when the expected
-    /// fields are missing or malformed.
+    /// Parse a TraceContext out of an inbound `params._meta` object's
+    /// `traceparent`, `tracestate` and `baggage`. Returns `None` when
+    /// `traceparent` is missing or malformed.
     pub fn from_meta_object(meta: &serde_json::Value) -> Option<Self> {
         let obj = meta.as_object()?;
         let traceparent = obj.get("traceparent")?.as_str()?;
         let tracestate = obj.get("tracestate").and_then(|v| v.as_str());
-        Self::parse(traceparent, tracestate)
+        let baggage = obj.get("baggage").and_then(|v| v.as_str());
+        Some(Self::parse(traceparent, tracestate)?.with_baggage(baggage))
     }
 
     /// Generate a random 8-byte span ID as 16 hex chars.
@@ -181,6 +207,103 @@ impl TraceContext {
         };
         format!("{:016x}", hash)
     }
+}
+
+/// Whether `value` is a W3C `tracestate`: at most 32 `key=value` list
+/// members with unique keys. Empty members between commas are allowed.
+fn valid_tracestate(value: &str) -> bool {
+    fn key_char(c: u8) -> bool {
+        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-' | b'*' | b'/')
+    }
+    fn valid_key(key: &str) -> bool {
+        let simple = |key: &str, max: usize, digit_first: bool| {
+            let bytes = key.as_bytes();
+            !bytes.is_empty()
+                && bytes.len() <= max
+                && (bytes[0].is_ascii_lowercase() || (digit_first && bytes[0].is_ascii_digit()))
+                && bytes.iter().all(|&c| key_char(c))
+        };
+        match key.split_once('@') {
+            Some((tenant, system)) => simple(tenant, 241, true) && simple(system, 14, false),
+            None => simple(key, 256, false),
+        }
+    }
+    fn valid_value(value: &str) -> bool {
+        let bytes = value.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 256
+            && bytes.last() != Some(&b' ')
+            && bytes
+                .iter()
+                .all(|&c| (0x20..=0x7e).contains(&c) && c != b',' && c != b'=')
+    }
+    if value.is_empty() {
+        return false;
+    }
+    let mut keys = std::collections::HashSet::new();
+    for member in value.split(',').map(|m| m.trim_matches([' ', '\t'])) {
+        if member.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = member.split_once('=') else {
+            return false;
+        };
+        if !valid_key(key) || !valid_value(val) || !keys.insert(key) || keys.len() > 32 {
+            return false;
+        }
+    }
+    !keys.is_empty()
+}
+
+/// Whether `value` is a W3C `baggage`: at most 8192 bytes and 180
+/// `key=value` list members, each with optional `;`-separated properties.
+fn valid_baggage(value: &str) -> bool {
+    fn token(s: &str) -> bool {
+        !s.is_empty()
+            && s.bytes().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            })
+    }
+    fn octets(s: &str) -> bool {
+        s.bytes()
+            .all(|c| matches!(c, 0x21 | 0x23..=0x2b | 0x2d..=0x3a | 0x3c..=0x5b | 0x5d..=0x7e))
+    }
+    let ows = |s: &str| s.trim_matches([' ', '\t']).to_owned();
+    if value.is_empty() || value.len() > 8192 {
+        return false;
+    }
+    let members: Vec<&str> = value.split(',').collect();
+    members.len() <= 180
+        && members.iter().all(|member| {
+            let mut parts = member.split(';');
+            let pair = parts.next().unwrap_or_default();
+            let Some((key, val)) = pair.split_once('=') else {
+                return false;
+            };
+            token(&ows(key))
+                && octets(&ows(val))
+                && parts.all(|property| match property.split_once('=') {
+                    Some((key, val)) => token(&ows(key)) && octets(&ows(val)),
+                    None => token(&ows(property)),
+                })
+        })
 }
 
 /// The HTTP transport's origin-admission rule, for config validation: a CORS
@@ -292,6 +415,86 @@ mod tests {
         .unwrap();
         assert_eq!(ctx.trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
         assert!(ctx.tracestate.is_none()); // whitespace-only tracestate → None
+    }
+
+    #[test]
+    fn reject_version_ff() {
+        assert!(
+            TraceContext::parse(
+                "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    #[test]
+    fn a_valid_tracestate_is_kept() {
+        for tracestate in [
+            "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE",
+            "rojo=1, ,congo=2",
+            "tenant@vendor=opaque value",
+        ] {
+            let ctx = TraceContext::parse(TRACEPARENT, Some(tracestate)).unwrap();
+            assert_eq!(ctx.tracestate.as_deref(), Some(tracestate), "{tracestate}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_tracestate_is_dropped() {
+        let too_many = (0..33)
+            .map(|i| format!("k{i}=v"))
+            .collect::<Vec<_>>()
+            .join(",");
+        for tracestate in [
+            "novalue",
+            "Upper=v",
+            "k=a,k=b",
+            "k=bad,value",
+            "k=a=b",
+            too_many.as_str(),
+        ] {
+            let ctx = TraceContext::parse(TRACEPARENT, Some(tracestate)).unwrap();
+            assert!(ctx.tracestate.is_none(), "{tracestate}");
+        }
+        let thirty_two = (0..32)
+            .map(|i| format!("k{i}=v"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let ctx = TraceContext::parse(TRACEPARENT, Some(&thirty_two)).unwrap();
+        assert_eq!(ctx.tracestate.as_deref(), Some(thirty_two.as_str()));
+    }
+
+    #[test]
+    fn baggage_is_read_from_meta_and_forwarded() {
+        let meta = serde_json::json!({
+            "traceparent": TRACEPARENT,
+            "tracestate": "rojo=1",
+            "baggage": "userId=alice,serverNode=DF%2028;prop",
+        });
+        let ctx = TraceContext::from_meta_object(&meta).unwrap();
+        assert_eq!(
+            ctx.baggage.as_deref(),
+            Some("userId=alice,serverNode=DF%2028;prop")
+        );
+        let out = ctx.to_meta_object();
+        assert_eq!(out["baggage"], "userId=alice,serverNode=DF%2028;prop");
+        assert_eq!(out["tracestate"], "rojo=1");
+        assert!(out["traceparent"].as_str().unwrap().starts_with("00-4bf9"));
+        let headers = ctx.propagation_headers();
+        assert!(headers.iter().any(|(name, _)| *name == "baggage"));
+    }
+
+    #[test]
+    fn invalid_baggage_is_dropped() {
+        for baggage in ["novalue", "k=has space", "k=a\"b", "=v"] {
+            let ctx = TraceContext::parse(TRACEPARENT, None)
+                .unwrap()
+                .with_baggage(Some(baggage));
+            assert!(ctx.baggage.is_none(), "{baggage}");
+        }
     }
 
     #[test]

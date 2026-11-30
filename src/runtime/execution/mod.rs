@@ -94,6 +94,54 @@ pub(crate) enum PipelineOutcome {
     /// resumes when the client answers them together. Always carries
     /// at least one request (an all-pruned gather completes instead).
     SuspendedMulti(Vec<ServerJsonRpcRequest>),
+    /// A step needs a client capability the request did not declare.
+    MissingCapability(MissingClientCapability),
+}
+
+/// What the retry that resumes a suspended pipeline brings of its own
+/// ([`ExecutionDispatcher::resume_pipeline`]).
+pub(crate) struct PipelineRetry {
+    pub request_id: crate::runtime::GatewayRequestId,
+    pub trace_context: Option<crate::transports::TraceContext>,
+    pub client_capabilities: crate::protocol::ClientCapabilities,
+    pub request_log_level: Option<crate::protocol::v_2026_07_28::wire::meta::LogLevel>,
+    pub cancellation_token: Option<tokio_util::sync::CancellationToken>,
+}
+
+/// The `-32021` `MissingRequiredClientCapability` refusal of a pipeline step.
+#[derive(Debug, Clone)]
+pub(crate) struct MissingClientCapability {
+    pub message: String,
+    /// The `ClientCapabilities` the step needs, e.g. `{"elicitation": {"form": {}}}`.
+    pub required_capabilities: Value,
+}
+
+impl MissingClientCapability {
+    /// The JSON-RPC error body: `data.requiredCapabilities` names what the
+    /// step needs.
+    pub(crate) fn error_body(&self) -> crate::protocol::JsonRpcErrorBody {
+        crate::protocol::JsonRpcErrorBody {
+            code: crate::protocol::MISSING_REQUIRED_CLIENT_CAPABILITY_CODE,
+            message: self.message.clone(),
+            data: Some(serde_json::json!({
+                "requiredCapabilities": self.required_capabilities,
+            })),
+        }
+    }
+
+    /// The error response to request `id`. Over HTTP the status is `400`.
+    pub(crate) fn response(&self, id: Value) -> crate::protocol::ProtocolHttpResponse {
+        crate::protocol::ProtocolHttpResponse {
+            http_status: 400,
+            response: crate::protocol::ProtocolResponse::JsonRpcError(
+                crate::protocol::JsonRpcError {
+                    jsonrpc: JSONRPC_VERSION,
+                    id: Some(id),
+                    error: self.error_body(),
+                },
+            ),
+        }
+    }
 }
 
 /// All context needed to dispatch a single tool/prompt/resource call to a backend adapter.
@@ -951,12 +999,17 @@ impl ExecutionDispatcher {
         outcome
     }
 
-    /// Resume a suspended pipeline after receiving a client response.
+    /// Resume a suspended pipeline after receiving a client response. The
+    /// remaining steps run as part of `retry`, the request that carries the
+    /// answer (SEP-2322): under its request id, client capabilities, log
+    /// level and cancellation token. The identity and arguments stay those
+    /// of the request that started the pipeline.
     pub(crate) fn resume_pipeline(
         &self,
         mut state: PipelineExecutionState,
         step_result: StepResult,
         pipeline_store: &dyn PipelineStore,
+        retry: PipelineRetry,
     ) -> PipelineOutcome {
         // Record the elicitation/sampling step result
         if state.current_step_index < state.steps.len() {
@@ -964,27 +1017,27 @@ impl ExecutionDispatcher {
             state.completed_steps.insert(step_id, step_result);
             state.current_step_index += 1;
         }
+        // The capability gate of every remaining step reads the state.
+        state.client_capabilities = retry.client_capabilities;
 
         let profile = state.tool_name.clone();
         let expr_ctx = state
             .request_context
             .to_expr_context(&state.tool_name, Some(&state.original_args));
+        let mut context = state.request_context.clone();
+        context.request_id = retry.request_id;
+        context.trace_context = retry.trace_context;
         let request = BackendInvocationRequest {
-            context: Arc::new(state.request_context.clone()),
+            context: Arc::new(context),
             tool_name: state.tool_name.clone(),
             arguments: Some(state.original_args.clone()),
             expr_ctx,
+            // The retry's own progress token is not threaded through the
+            // resume; progress steps after a resume emit nothing.
             progress_token: None,
-            // Resume path: like `progress_token`, the per-request log
-            // floor was a property of the original (now-returned)
-            // request. A resume that re-runs `log` steps thus suppresses
-            // them (None ⇒ suppress-all), which is the spec-safe default.
-            request_log_level: None,
+            request_log_level: retry.request_log_level,
             client_capabilities: state.client_capabilities.clone(),
-            // Resume path: the token was dropped when the original
-            // request returned; cancellation during resume is picked up
-            // from the bus by a fresh subscription in the runtime.
-            cancellation_token: None,
+            cancellation_token: retry.cancellation_token,
             // Resume path: idempotency hint is not re-derived; the
             // first-call sub-step requests carried it forward through
             // their persisted state, so resumed sub-steps re-build a
@@ -1122,15 +1175,23 @@ impl ExecutionDispatcher {
                         let caller_bearer = request.context.inbound_bearer.clone();
                         let caller_request_id = request.context.request_id.as_str().to_owned();
                         let connect_link = Arc::clone(&request.context.connect_link);
-                        // Forward the client's progress token so upstream
-                        // progress correlates for the client.
+                        // The upstream reports progress under the client's
+                        // token; the client reads no upstream notification,
+                        // so that progress is not relayed.
                         let progress_token = request.progress_token.clone();
+                        let trace_meta = request
+                            .context
+                            .trace_context
+                            .as_ref()
+                            .map(crate::transports::TraceContext::to_meta_object);
                         // Federated dispatch is async (a network call to the
                         // upstream); bridge to the sync dispatch path the same
-                        // way binding plugins do. Upstream server-requests
-                        // (sampling/elicitation/roots) + progress are bridged
-                        // to the client. The request's cancellation ends the
-                        // wait and is passed on to the upstream.
+                        // way binding plugins do. The gateway serves no
+                        // upstream request for input (it declares no
+                        // elicitation or sampling), so an upstream that asks
+                        // for input answers the caller with an error. The
+                        // request's cancellation ends the wait and is passed
+                        // on to the upstream.
                         let outcome = tokio::task::block_in_place(|| {
                             tokio::runtime::Handle::current().block_on(
                                 engine.call_tool_cancellable(
@@ -1146,6 +1207,7 @@ impl ExecutionDispatcher {
                                         connect_link: Some(&connect_link),
                                     },
                                     progress_token.as_ref(),
+                                    trace_meta.as_ref(),
                                     request.cancellation_token.as_ref(),
                                 ),
                             )
@@ -1155,6 +1217,18 @@ impl ExecutionDispatcher {
                             Ok(None) => cancelled_in_flight_result(&source, "federation"),
                             Err(UpstreamError::NotLinked { message }) => {
                                 not_linked_result(request, &message)
+                            }
+                            // Invalid params is about the caller's arguments,
+                            // so the upstream's own words go back as a tool
+                            // error the model can correct (SEP-1303).
+                            Err(e)
+                                if e.jsonrpc_code()
+                                    == Some(i64::from(crate::protocol::INVALID_PARAMS_CODE)) =>
+                            {
+                                invalid_federated_arguments_result(
+                                    &request.tool_name,
+                                    e.jsonrpc_message().unwrap_or("invalid params"),
+                                )
                             }
                             Err(e) => {
                                 // Opaque client message + correlation id. The
@@ -1805,9 +1879,8 @@ impl PluginCall<'_> {
 
         let mut headers = Vec::new();
         if let Some(tc) = request.context.trace_context.as_ref() {
-            headers.push(("traceparent".to_owned(), tc.child_traceparent()));
-            if let Some(ts) = tc.tracestate.as_deref() {
-                headers.push(("tracestate".to_owned(), ts.to_owned()));
+            for (name, value) in tc.propagation_headers() {
+                headers.push((name.to_owned(), value));
             }
         }
         if self.reply != PluginReply::Binding {
@@ -1983,9 +2056,8 @@ async fn execute_binding_plugin_streaming(
 
     let mut headers = Vec::new();
     if let Some(tc) = request.context.trace_context.as_ref() {
-        headers.push(("traceparent".to_owned(), tc.child_traceparent()));
-        if let Some(ts) = tc.tracestate.as_deref() {
-            headers.push(("tracestate".to_owned(), ts.to_owned()));
+        for (name, value) in tc.propagation_headers() {
+            headers.push((name.to_owned(), value));
         }
     }
     // Surface the tool name to backends that include it in their
@@ -2362,8 +2434,24 @@ fn run_async_in_sync_context(
 /// Map an upstream MCP `CallToolResult` value into the gateway's
 /// [`ToolCallResult`]. The upstream speaks the same protocol, so the
 /// shape matches; fields are extracted defensively and a malformed
-/// `content` array falls back to a single text block.
+/// `content` array falls back to a single text block. A result whose
+/// `resultType` is not `complete` is a tool error: the gateway cannot
+/// serve it as an answer ([`upstream_result_refusal`]).
+///
+/// [`upstream_result_refusal`]: crate::runtime::federation::upstream_result_refusal
 fn federated_value_to_result(value: Value) -> ToolCallResult {
+    if let Some(reason) = crate::runtime::federation::upstream_result_refusal("tools/call", &value)
+    {
+        tracing::warn!(target: "mcpg::federation", %reason, "federated tool result refused");
+        return ToolCallResult {
+            content: vec![ToolContent::text(format!(
+                "the federated tool did not complete: {reason}"
+            ))],
+            structured_content: None,
+            is_error: true,
+            meta: None,
+        };
+    }
     let is_error = value
         .get("isError")
         .and_then(Value::as_bool)
@@ -2382,9 +2470,60 @@ fn federated_value_to_result(value: Value) -> ToolCallResult {
     }
 }
 
+/// Longest upstream invalid-params message passed on to the caller.
+const MAX_UPSTREAM_INVALID_PARAMS_MESSAGE: usize = 512;
+
+/// The tool error for a federated call the upstream refused with invalid
+/// params: the upstream's message, cut to a bounded length.
+fn invalid_federated_arguments_result(tool_name: &str, message: &str) -> ToolCallResult {
+    let message: String = message
+        .chars()
+        .take(MAX_UPSTREAM_INVALID_PARAMS_MESSAGE)
+        .collect();
+    ToolCallResult {
+        content: vec![ToolContent::text(format!(
+            "Input validation failed for tool '{tool_name}': {message}. Inspect the tool's \
+             inputSchema via tools/list and retry."
+        ))],
+        structured_content: None,
+        is_error: true,
+        meta: None,
+    }
+}
+
 #[cfg(test)]
 mod federated_value_tests {
     use super::*;
+
+    #[test]
+    fn a_result_that_is_not_complete_is_a_tool_error() {
+        for result in [
+            serde_json::json!({ "resultType": "input_required", "inputRequests": {} }),
+            serde_json::json!({ "resultType": "task", "task": { "taskId": "t1" } }),
+            serde_json::json!({ "resultType": "later" }),
+        ] {
+            let mapped = federated_value_to_result(result.clone());
+            assert!(mapped.is_error, "{result}");
+        }
+        let complete = federated_value_to_result(serde_json::json!({
+            "resultType": "complete",
+            "content": [{ "type": "text", "text": "hi" }]
+        }));
+        assert!(!complete.is_error);
+    }
+
+    #[test]
+    fn an_upstream_invalid_params_message_is_bounded() {
+        let long = "x".repeat(2_000);
+        let result = invalid_federated_arguments_result("up.search", &long);
+        assert!(result.is_error);
+        let text = serde_json::to_value(&result.content[0]).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(text.contains("up.search"));
+        assert!(text.len() < 700, "{}", text.len());
+    }
 
     #[test]
     fn maps_upstream_call_tool_result_fields() {
@@ -3811,7 +3950,7 @@ pub(crate) fn extract_error_message(result: &ToolCallResult) -> Option<String> {
 pub(crate) fn hash_sampling_messages(messages: &[crate::config::SamplingMessageConfig]) -> String {
     let mut hasher = blake3::Hasher::new();
     for m in messages {
-        hasher.update(m.role.as_bytes());
+        hasher.update(m.role.as_str().as_bytes());
         hasher.update(b"\x1f"); // unit separator — keep delimiter unambiguous
         hasher.update(m.content.as_bytes());
         hasher.update(b"\x1e"); // record separator
@@ -3819,111 +3958,12 @@ pub(crate) fn hash_sampling_messages(messages: &[crate::config::SamplingMessageC
     format!("blake3:{}", hasher.finalize().to_hex())
 }
 
-/// (SEP-1330): elicitation `requestedSchema` is restricted to
-/// a flat JSON Schema where every property is a *primitive* type
-/// (string, number, integer, boolean, enum, plus null). Nested
-/// objects and arrays MUST be rejected so client UIs can render a
-/// simple form. Returns `Err(reason)` when the schema violates the
-/// restriction; `Ok(())` when absent or compliant.
+/// (SEP-1330, SEP-1034): elicitation `requestedSchema` is a flat object of
+/// `PrimitiveSchemaDefinition` properties, each `default` of its own type.
+/// Config load runs the same check, so a refusal here is a schema that
+/// reached the runtime without it. `Ok(())` when absent or compliant.
 pub(crate) fn validate_elicitation_requested_schema(schema: Option<&Value>) -> Result<(), String> {
-    let Some(schema) = schema else {
-        return Ok(());
-    };
-    let obj = match schema.as_object() {
-        Some(o) => o,
-        None => return Err("requestedSchema must be a JSON object".to_owned()),
-    };
-    // Top-level type must be `object` per SEP-1330.
-    if let Some(t) = obj.get("type")
-        && t != "object"
-    {
-        return Err(format!(
-            "requestedSchema top-level type must be 'object', got {t}"
-        ));
-    }
-    let Some(props) = obj.get("properties").and_then(|v| v.as_object()) else {
-        // No properties → nothing to enumerate is acceptable; the form
-        // would just be empty, which is degenerate but not invalid.
-        return Ok(());
-    };
-    const PRIMITIVES: &[&str] = &["string", "number", "integer", "boolean", "null"];
-    for (name, prop) in props {
-        let pobj = match prop.as_object() {
-            Some(o) => o,
-            None => {
-                return Err(format!(
-                    "requestedSchema.properties.{name} must be an object schema"
-                ));
-            }
-        };
-        // `enum` covers a closed set of primitive choices.
-        if pobj.contains_key("enum") {
-            continue;
-        }
-        // SEP-1330 titled enum — `oneOf` of `{const, title}` pairs.
-        if pobj.contains_key("oneOf") || pobj.contains_key("anyOf") {
-            continue;
-        }
-        match pobj.get("type") {
-            Some(Value::String(s)) if s == "array" => {
-                // SEP-1330 multi-select — `items` shape carries the
-                // per-element constraint (enum / anyOf-titled). We
-                // accept the array wrapper without recursing into
-                // `items`: the spec's intent is that operator-authored
-                // schemas can declare multi-select form widgets, and
-                // the client is responsible for honouring the inner
-                // shape. Bracket bounds (`minItems`/`maxItems`) are
-                // free-form metadata for the renderer.
-                if !pobj.contains_key("items") {
-                    return Err(format!(
-                        "requestedSchema.properties.{name} is type 'array' but lacks `items`"
-                    ));
-                }
-            }
-            Some(Value::String(s)) => {
-                if !PRIMITIVES.contains(&s.as_str()) {
-                    return Err(format!(
-                        "requestedSchema.properties.{name}.type {s:?} \
-                         is not a primitive (allowed: {PRIMITIVES:?}, 'array', \
-                         or one of 'enum' / 'oneOf' / 'anyOf')"
-                    ));
-                }
-            }
-            Some(Value::Array(items)) => {
-                // Type unions like ["string", "null"] — every entry MUST
-                // be a primitive.
-                for t in items {
-                    let s = match t.as_str() {
-                        Some(s) => s,
-                        None => {
-                            return Err(format!(
-                                "requestedSchema.properties.{name}.type entries must be strings"
-                            ));
-                        }
-                    };
-                    if !PRIMITIVES.contains(&s) {
-                        return Err(format!(
-                            "requestedSchema.properties.{name}.type union \
-                             contains non-primitive {s:?}"
-                        ));
-                    }
-                }
-            }
-            Some(other) => {
-                return Err(format!(
-                    "requestedSchema.properties.{name}.type must be a string \
-                     or array, got {other}"
-                ));
-            }
-            None => {
-                return Err(format!(
-                    "requestedSchema.properties.{name} must declare a primitive 'type' \
-                     (or 'enum' / 'oneOf' / 'anyOf')"
-                ));
-            }
-        }
-    }
-    Ok(())
+    crate::config::elicitation::validate_requested_schema(schema)
 }
 
 /// (SEP-2260): mint a server-request id for an elicitation /
@@ -3954,11 +3994,36 @@ fn mint_server_request_id(context: &RequestContext) -> String {
     format!("srv-req-{}", uuid::Uuid::new_v4())
 }
 
+/// `_meta` key of an elicitation step's `presentation_hint`: the MCP
+/// elicitation request has no presentation field of its own.
+pub(crate) const PRESENTATION_HINT_META_KEY: &str = "dev.mcpg/presentationHint";
+
+/// `meta` with the presentation hint under [`PRESENTATION_HINT_META_KEY`].
+pub(crate) fn with_presentation_hint(meta: Option<Value>, hint: Option<&str>) -> Option<Value> {
+    let Some(hint) = hint else {
+        return meta;
+    };
+    let mut out = match meta {
+        Some(Value::Object(existing)) => existing,
+        Some(other) => {
+            let mut m = serde_json::Map::new();
+            m.insert("_original".to_owned(), other);
+            m
+        }
+        None => serde_json::Map::new(),
+    };
+    out.insert(
+        PRESENTATION_HINT_META_KEY.to_owned(),
+        Value::String(hint.to_owned()),
+    );
+    Some(Value::Object(out))
+}
+
 /// Merge a trace-context `_meta` payload into an existing `meta:
-/// Option<Value>` slot (SEP-414 draft). Copies in the current
-/// trace-context's CHILD `traceparent` (a fresh child span, not the
-/// inherited parent) plus tracestate; existing `meta` keys are preserved
-/// (lossless merge). Returns `meta` unchanged when `tc` is `None`.
+/// Option<Value>` slot. Copies in the current trace-context's CHILD
+/// `traceparent` (a fresh child span, not the inherited parent) plus
+/// `tracestate` and `baggage`; other `meta` keys are preserved. Returns
+/// `meta` unchanged when `tc` is `None`.
 pub(crate) fn inject_trace_into_meta(
     meta: Option<Value>,
     tc: Option<&crate::transports::TraceContext>,

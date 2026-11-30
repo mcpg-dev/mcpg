@@ -24,7 +24,9 @@ impl GatewayRuntime {
         request_context: &RequestContext,
     ) -> Option<ProtocolHttpResponse> {
         let headers = request_context.param_headers.as_deref()?;
-        if self.is_admission_tool(name) && !request_context.realtime_admission {
+        if (self.is_admission_tool(name) && !request_context.realtime_admission)
+            || self.tool_hidden_from_non_apps_client(request_context, name)
+        {
             return None;
         }
         let route = self.capability_registry.tool_route(name)?;
@@ -55,9 +57,12 @@ impl GatewayRuntime {
         materialize_as_task: bool,
         request_context: &Arc<RequestContext>,
     ) -> ProtocolHttpResponse {
-        // The realtime admission tool answers only the gateway's own calls;
-        // to a caller it is an unknown tool.
-        if self.is_admission_tool(&params.name) && !request_context.realtime_admission {
+        // The realtime admission tool answers only the gateway's own calls,
+        // and an app-only tool only MCP Apps hosts; to any other caller it
+        // is an unknown tool.
+        if (self.is_admission_tool(&params.name) && !request_context.realtime_admission)
+            || self.tool_hidden_from_non_apps_client(request_context, &params.name)
+        {
             return protocol_http_error(
                 200,
                 Some(request_id),
@@ -455,9 +460,9 @@ impl GatewayRuntime {
                 // register a cancellation token for the
                 // duration of this synchronous tool call so
                 // `notifications/cancelled` published between
-                // now and completion can abort at the next
-                // pipeline step boundary. The RAII cleanup
-                // drops the registry entry on any exit path.
+                // now and completion, or the HTTP client going away,
+                // can abort at the next pipeline step boundary. The RAII
+                // cleanup drops the registry entry on any exit path.
                 // Filed under the CLIENT's JSON-RPC id, which is the only
                 // handle `notifications/cancelled` can name it by — the
                 // internal request UUID never reaches the wire.
@@ -469,6 +474,7 @@ impl GatewayRuntime {
                     &cancel_key,
                     request_context.session_id.as_deref(),
                     request_context.identity.principal_id(),
+                    request_context.disconnected.as_ref(),
                 );
                 let _cancel_cleanup =
                     scopeguard_cancellation(self.cancellation_tokens.clone(), cancel_key.clone());
@@ -1495,7 +1501,7 @@ impl GatewayRuntime {
                     };
                     let task_id = record.task.task_id.clone();
                     // Emit initial working notification
-                    self.deliver_task_status_notification(&session_id, &record.task);
+                    self.deliver_task_status_notification(&session_id, &record);
 
                     // Spawn background execution
                     let task_store = self.task_store.clone();
@@ -1519,6 +1525,7 @@ impl GatewayRuntime {
                         &task_id_clone,
                         Some(task_owner.as_str()),
                         request_context.identity.principal_id(),
+                        None,
                     );
                     exec_req.cancellation_token = Some(cancel_token.clone());
                     let tokens_registry = self.cancellation_tokens.clone();
@@ -1718,13 +1725,22 @@ impl GatewayRuntime {
                                         let msg = pipeline_store::DeliveryMessage {
                                             kind: pipeline_store::DeliveryKind::Notification,
                                             jsonrpc_message: serde_json::to_value(
-                                                task_status_notification(&record.task),
+                                                task_status_notification(&record),
                                             )
                                             .expect("task status notification serialized"),
                                         };
                                         let _ =
                                             delivery_bus.publish(&session_id_for_spawn, msg).await;
                                     }
+                                    return;
+                                }
+                                execution::PipelineOutcome::MissingCapability(missing) => {
+                                    let _ = pipeline_store.delete_pipeline(&pipeline_id_for_task);
+                                    let _ = task_store.store_task_terminal(
+                                        &task_id_clone,
+                                        crate::protocol::TaskStatus::Failed,
+                                        task_store::TerminalEnvelope::error(missing.error_body()),
+                                    );
                                     return;
                                 }
                                 execution::PipelineOutcome::SuspendedMulti(_) => {
@@ -1798,23 +1814,20 @@ impl GatewayRuntime {
                             payload_truncated: req_truncated || resp_truncated,
                         });
 
-                        // persist the exact JSON-RPC
-                        // envelope the wrapped `tools/call` would
-                        // have returned. Per the tools spec an
-                        // `isError: true` ToolCallResult is still
-                        // a successful JSON-RPC response, so both
-                        // error-free and tool-execution-error
-                        // outcomes are wrapped as Success here.
-                        let is_error = result.is_error;
-                        let status = if is_error {
-                            crate::protocol::TaskStatus::Failed
-                        } else {
-                            crate::protocol::TaskStatus::Completed
-                        };
+                        // Persist the exact JSON-RPC envelope the wrapped
+                        // `tools/call` would have returned. An
+                        // `isError: true` ToolCallResult is still a
+                        // successful JSON-RPC response, so the task is
+                        // `completed` with the tool result; `failed` is
+                        // reserved for a JSON-RPC error.
                         let result_json =
                             serde_json::to_value(&result).unwrap_or(serde_json::json!({}));
                         let envelope = task_store::TerminalEnvelope::success(result_json);
-                        let _ = task_store.store_task_terminal(&task_id_clone, status, envelope);
+                        let _ = task_store.store_task_terminal(
+                            &task_id_clone,
+                            crate::protocol::TaskStatus::Completed,
+                            envelope,
+                        );
                         // Emit the terminal status notification on the
                         // delivery bus. The task is owned by
                         // `task_owner_for_spawn`; the bus stays keyed on
@@ -1825,7 +1838,7 @@ impl GatewayRuntime {
                             let msg = pipeline_store::DeliveryMessage {
                                 kind: pipeline_store::DeliveryKind::Notification,
                                 jsonrpc_message: serde_json::to_value(task_status_notification(
-                                    &final_record.task,
+                                    &final_record,
                                 ))
                                 .expect("task status notification serialized"),
                             };
@@ -2126,6 +2139,50 @@ impl GatewayRuntime {
                         // SEP-2322 multi-entry MRTR — a `gather` step
                         // suspended on several inputs at once, answered
                         // as one `InputRequiredResult.inputRequests` map.
+                        execution::PipelineOutcome::MissingCapability(missing) => {
+                            metrics::counter!(
+                                "mcpg_binding_executions_total",
+                                "backend_name" => params.name.clone(),
+                                "backend" => backend.clone(),
+                                "outcome" => "missing_capability",
+                            )
+                            .increment(1);
+                            let _ = self
+                                .pipeline_store
+                                .delete_pipeline(execution_request.context.request_id.as_str());
+                            // The pre-dispatch gates already ran, so the refusal
+                            // goes through the post-dispatch chain too: an audit
+                            // trail that holds a pre record also gets its post
+                            // record. A post gate that refuses answers instead.
+                            let refused = crate::protocol::ToolCallResult {
+                                content: vec![crate::protocol::ToolContent::text(
+                                    missing.message.clone(),
+                                )],
+                                structured_content: None,
+                                is_error: true,
+                                meta: None,
+                            };
+                            let refused_args = execution_request
+                                .arguments
+                                .clone()
+                                .unwrap_or(serde_json::json!({}));
+                            let audited = self
+                                .finalize_tool_result(
+                                    request_context,
+                                    request_id.clone(),
+                                    &params.name,
+                                    &refused_args,
+                                    refused,
+                                    (binding_elapsed * 1000.0) as u64,
+                                    &plugin_gate_meta,
+                                )
+                                .boxed()
+                                .await;
+                            if matches!(audited.response, ProtocolResponse::JsonRpcError(_)) {
+                                return audited;
+                            }
+                            missing.response(request_id)
+                        }
                         execution::PipelineOutcome::SuspendedMulti(server_requests) => {
                             metrics::counter!(
                                 "mcpg_binding_executions_total",

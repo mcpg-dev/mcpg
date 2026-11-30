@@ -289,7 +289,11 @@ fn denial_response(
         return error_response(StatusCode::FORBIDDEN, "access_denied", None);
     };
     let config = state.config.load();
-    let metadata = sanitize_header_quotes(&resource_metadata_url(&config, None));
+    // No pointer without resource metadata: the well-known document is not
+    // served then.
+    let metadata = resource_metadata_url(&config, None)
+        .map(|url| format!("resource_metadata=\"{}\", ", sanitize_header_quotes(&url)))
+        .unwrap_or_default();
     let algs = runtime
         .dpop_challenge()
         .map(|dpop| dpop.algs.to_owned())
@@ -299,17 +303,14 @@ fn denial_response(
         (
             "insufficient_scope",
             format!(
-                "{DPOP_SCHEME} resource_metadata=\"{metadata}\", error=\"insufficient_scope\", \
-                 scope=\"{scope}\", algs=\"{algs}\""
+                "{DPOP_SCHEME} {metadata}error=\"insufficient_scope\", scope=\"{scope}\", \
+                 algs=\"{algs}\""
             ),
         )
     } else {
         (
             "sign_in_required",
-            format!(
-                "{DPOP_SCHEME} resource_metadata=\"{metadata}\", error=\"sign_in_required\", \
-                 algs=\"{algs}\""
-            ),
+            format!("{DPOP_SCHEME} {metadata}error=\"sign_in_required\", algs=\"{algs}\""),
         )
     };
     let mut response = error_response(StatusCode::FORBIDDEN, error, None);

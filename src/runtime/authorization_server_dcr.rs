@@ -648,6 +648,9 @@ impl AuthorizationServer {
         .await;
         match stored {
             Ok(Some(record)) => {
+                crate::protocol::shared::deprecation::meter_deprecated_feature(
+                    crate::protocol::shared::deprecation::FEATURE_DYNAMIC_CLIENT_REGISTRATION,
+                );
                 tracing::info!(
                     client_id = %record.client_id,
                     authorized_by = authorized_by.map_or("", AuthorizedBy::as_str),

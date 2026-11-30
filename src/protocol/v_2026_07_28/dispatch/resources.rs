@@ -177,17 +177,19 @@ pub(crate) fn resource_template(t: &crate::protocol::ResourceTemplate) -> Resour
 /// Stamp a `resources/read` success into the `CacheableResult` envelope
 /// (SEP-2549/2322): `resultType:"complete"` plus the required `ttlMs` +
 /// `cacheScope` (already-present values are preserved), so
-/// `resources/read` matches `resources/list`. A result that already names
-/// its `resultType`, and an error, pass through untouched.
+/// `resources/read` matches `resources/list`. A result whose `resultType`
+/// is already `complete` still gets the missing cache fields; one that
+/// names another `resultType`, and an error, pass through untouched.
 pub(crate) fn stamp_resource_read(mut response: ProtocolHttpResponse) -> ProtocolHttpResponse {
+    use crate::protocol::shared::caching::RESULT_TYPE_COMPLETE;
     if let ProtocolResponse::JsonRpcSuccess(success) = &mut response.response
         && let Some(obj) = success.result.as_object_mut()
-        && !obj.contains_key("resultType")
+        && obj
+            .get("resultType")
+            .is_none_or(|kind| kind.as_str() == Some(RESULT_TYPE_COMPLETE))
     {
-        obj.insert(
-            "resultType".to_owned(),
-            Value::String(crate::protocol::shared::caching::RESULT_TYPE_COMPLETE.to_owned()),
-        );
+        obj.entry("resultType")
+            .or_insert_with(|| Value::String(RESULT_TYPE_COMPLETE.to_owned()));
         obj.entry("ttlMs").or_insert_with(|| {
             Value::Number(crate::protocol::shared::caching::DEFAULT_READ_TTL_MS.into())
         });
@@ -201,4 +203,54 @@ pub(crate) fn stamp_resource_read(mut response: ProtocolHttpResponse) -> Protoco
             .or_insert_with(|| Value::String("private".to_owned()));
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::shared::jsonrpc::JsonRpcSuccess;
+
+    fn success(result: Value) -> ProtocolHttpResponse {
+        ProtocolHttpResponse {
+            http_status: 200,
+            response: ProtocolResponse::JsonRpcSuccess(JsonRpcSuccess {
+                jsonrpc: "2.0",
+                id: serde_json::json!(1),
+                result,
+            }),
+        }
+    }
+
+    fn result_of(response: ProtocolHttpResponse) -> Value {
+        match response.response {
+            ProtocolResponse::JsonRpcSuccess(success) => success.result,
+            _ => panic!("not a success"),
+        }
+    }
+
+    #[test]
+    fn a_complete_read_without_ttl_gets_the_cache_fields() {
+        let stamped = result_of(stamp_resource_read(success(serde_json::json!({
+            "resultType": "complete",
+            "contents": []
+        }))));
+        assert_eq!(stamped["resultType"], "complete");
+        assert!(stamped["ttlMs"].is_u64(), "{stamped}");
+        assert_eq!(stamped["cacheScope"], "private");
+
+        let kept = result_of(stamp_resource_read(success(serde_json::json!({
+            "contents": [], "ttlMs": 5, "cacheScope": "public"
+        }))));
+        assert_eq!(kept["resultType"], "complete");
+        assert_eq!(kept["ttlMs"], 5);
+        assert_eq!(kept["cacheScope"], "public");
+    }
+
+    #[test]
+    fn another_result_type_passes_through() {
+        let other = result_of(stamp_resource_read(success(serde_json::json!({
+            "resultType": "input_required"
+        }))));
+        assert!(other.get("ttlMs").is_none(), "{other}");
+    }
 }

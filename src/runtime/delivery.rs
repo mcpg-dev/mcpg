@@ -91,29 +91,32 @@ impl GatewayRuntime {
     pub(crate) fn deliver_task_status_notification(
         &self,
         session_id: &str,
-        task: &crate::protocol::Task,
+        record: &task_store::TaskRecord,
     ) {
         let message = pipeline_store::DeliveryMessage {
             kind: pipeline_store::DeliveryKind::Notification,
-            jsonrpc_message: serde_json::to_value(task_status_notification(task))
+            jsonrpc_message: serde_json::to_value(task_status_notification(record))
                 .expect("task status notification serialized"),
         };
         super::stores::block_on_store(self.delivery_bus.publish(session_id, message)).ok();
     }
 
+    /// The notifications the request `request_id` of a session buffered,
+    /// drained.
     pub fn take_pending_deliveries(
         &self,
         session_id: &str,
+        request_id: &str,
     ) -> Vec<pipeline_store::DeliveryMessage> {
         self.pipeline_store
-            .take_pending_deliveries(session_id)
+            .take_pending_deliveries(session_id, request_id)
             .unwrap_or_default()
     }
 
-    /// Drop the notifications a session still buffers, unread: no request
-    /// that could drain them comes.
+    /// Drop the notifications a session still buffers for any request,
+    /// unread: no request that could drain them comes.
     pub(crate) fn discard_pending_deliveries(&self, session_id: &str) {
-        let _ = self.pipeline_store.take_pending_deliveries(session_id);
+        let _ = self.pipeline_store.discard_session_deliveries(session_id);
     }
 
     /// Subscribe to delivery messages for a session.
@@ -136,6 +139,7 @@ impl GatewayRuntime {
     /// result projected onto the surface that started it, or a fresh
     /// `InputRequiredResult` when the pipeline suspends again. A `gather`
     /// step takes the answer as a batch of one.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resume_single_input(
         &self,
         request_context: &RequestContext,
@@ -144,6 +148,7 @@ impl GatewayRuntime {
         token: &str,
         result: Option<Value>,
         error: Option<JsonRpcErrorBody>,
+        retry: ResumeRetry<'_>,
     ) -> ProtocolHttpResponse {
         let pipeline_state = match self.load_resumable_pipeline(pipeline_id, &reply_id) {
             Ok(state) => state,
@@ -153,6 +158,9 @@ impl GatewayRuntime {
             self.reject_foreign_pipeline_resumer(request_context, &pipeline_state, &reply_id)
         {
             return denied;
+        }
+        if let Some(refused) = reject_mismatched_retry(&pipeline_state, &retry, &reply_id) {
+            return refused;
         }
         if matches!(
             pipeline_state.steps.get(pipeline_state.current_step_index),
@@ -168,11 +176,21 @@ impl GatewayRuntime {
             };
             let answers = std::collections::BTreeMap::from([(token.to_owned(), answer)]);
             return self
-                .resume_gather(request_context, reply_id, pipeline_state, answers)
+                .resume_gather(request_context, reply_id, pipeline_state, answers, retry)
                 .await;
         }
         if pipeline_state.pending_server_request_id.as_deref() != Some(token) {
             return self.no_pending_request(request_context, reply_id);
+        }
+        if error.is_none()
+            && let Some(crate::config::PipelineStepConfig::Elicitation(step)) =
+                pipeline_state.steps.get(pipeline_state.current_step_index)
+            && matches!(step.mode, crate::config::PipelineElicitationMode::Form)
+            && let Some(schema) = step.requested_schema.as_ref()
+            && let Some(refused) =
+                refuse_unfit_elicitation_answer(schema, result.as_ref(), &reply_id)
+        {
+            return refused;
         }
 
         // A resume that loses the race finds the pipeline already taken.
@@ -204,10 +222,13 @@ impl GatewayRuntime {
         // arm enforces the tool's outputSchema on the result.
         let pipeline_tool_name = pipeline_state.tool_name.clone();
         let origin = PipelineOrigin::of(&pipeline_state);
+        let (pipeline_retry, _cancel_cleanup) =
+            self.pipeline_retry(request_context, &reply_id, &retry);
         let outcome = self.execution_dispatcher.resume_pipeline(
             pipeline_state,
             step_result,
             &*self.pipeline_store,
+            pipeline_retry,
         );
         self.delete_pending_request_of(token, pipeline_id);
 
@@ -237,6 +258,7 @@ impl GatewayRuntime {
         reply_id: Value,
         pipeline_id: &str,
         responses: std::collections::BTreeMap<String, Value>,
+        retry: ResumeRetry<'_>,
     ) -> ProtocolHttpResponse {
         let pipeline_state = match self.load_resumable_pipeline(pipeline_id, &reply_id) {
             Ok(state) => state,
@@ -247,8 +269,45 @@ impl GatewayRuntime {
         {
             return denied;
         }
-        self.resume_gather(request_context, reply_id, pipeline_state, responses)
+        if let Some(refused) = reject_mismatched_retry(&pipeline_state, &retry, &reply_id) {
+            return refused;
+        }
+        self.resume_gather(request_context, reply_id, pipeline_state, responses, retry)
             .await
+    }
+
+    /// The [`execution::PipelineRetry`] of the retry `request_context`, and
+    /// the guard of the cancellation token it registers under the retry's
+    /// JSON-RPC id, so `notifications/cancelled` for the retry, or the
+    /// retry's client closing its connection, stops the resumed steps.
+    fn pipeline_retry(
+        &self,
+        request_context: &RequestContext,
+        reply_id: &Value,
+        retry: &ResumeRetry<'_>,
+    ) -> (execution::PipelineRetry, super::util::CancellationCleanup) {
+        let cancel_key = Self::request_cancellation_key(
+            request_context.session_id.as_deref(),
+            &reply_id.to_string(),
+        );
+        let token = self.register_cancellation_token(
+            &cancel_key,
+            request_context.session_id.as_deref(),
+            request_context.identity.principal_id(),
+            request_context.disconnected.as_ref(),
+        );
+        let cleanup =
+            super::util::scopeguard_cancellation(self.cancellation_tokens.clone(), cancel_key);
+        (
+            execution::PipelineRetry {
+                request_id: request_context.request_id.clone(),
+                trace_context: request_context.trace_context.clone(),
+                client_capabilities: self.client_capabilities_for_context(request_context),
+                request_log_level: retry.request_log_level,
+                cancellation_token: Some(token),
+            },
+            cleanup,
+        )
     }
 
     /// The suspended pipeline `pipeline_id`, or the answer to a resume of
@@ -311,6 +370,7 @@ impl GatewayRuntime {
         reply_id: Value,
         pipeline_state: pipeline_store::PipelineExecutionState,
         responses: std::collections::BTreeMap<String, Value>,
+        retry: ResumeRetry<'_>,
     ) -> ProtocolHttpResponse {
         let pipeline_id_owned = pipeline_state.pipeline_id.clone();
         let pipeline_id = pipeline_id_owned.as_str();
@@ -334,6 +394,20 @@ impl GatewayRuntime {
             .iter()
             .map(|i| i.correlation_token().to_owned())
             .collect();
+        for input in &gather.inputs {
+            if let crate::config::GatherInputConfig::Elicitation {
+                correlation_token,
+                requested_schema: Some(schema),
+                ..
+            } = input
+                && let Some(answer) = responses.get(correlation_token)
+                && answer.get("error").is_none()
+                && let Some(refused) =
+                    refuse_unfit_elicitation_answer(schema, Some(answer), &reply_id)
+            {
+                return refused;
+            }
+        }
 
         // CAS: atomically claim the pipeline for execution.
         let claimed = self
@@ -361,10 +435,13 @@ impl GatewayRuntime {
             duration_ms: 0,
         };
         let origin = PipelineOrigin::of(&pipeline_state);
+        let (pipeline_retry, _cancel_cleanup) =
+            self.pipeline_retry(request_context, &reply_id, &retry);
         let outcome = self.execution_dispatcher.resume_pipeline(
             pipeline_state,
             step_result,
             &*self.pipeline_store,
+            pipeline_retry,
         );
 
         // Best-effort cleanup of this pipeline's per-token pending-request
@@ -459,6 +536,30 @@ impl GatewayRuntime {
                 )
                 .await
             }
+            execution::PipelineOutcome::MissingCapability(missing) => {
+                let _ = self.pipeline_store.delete_pipeline(resumed.pipeline_id);
+                // The refusal ends the call, so the post-dispatch chain records
+                // it as it records a completed result.
+                if resumed.surface == pipeline_store::PipelineSurface::Tool {
+                    let refused = crate::protocol::ToolCallResult {
+                        content: vec![crate::protocol::ToolContent::text(missing.message.clone())],
+                        structured_content: None,
+                        is_error: true,
+                        meta: None,
+                    };
+                    let _ = self
+                        .finish_resumed_tool_pipeline(resumed.origin, refused)
+                        .await;
+                }
+                if let Some(task_id) = resumed.related_task_id {
+                    let _ = self.task_store.store_task_terminal(
+                        task_id,
+                        crate::protocol::TaskStatus::Failed,
+                        task_store::TerminalEnvelope::error(missing.error_body()),
+                    );
+                }
+                missing.response(resumed.reply_id)
+            }
         }
     }
 
@@ -472,21 +573,20 @@ impl GatewayRuntime {
         resumed: &ResumedPipeline<'_>,
         tool_result: &crate::protocol::ToolCallResult,
     ) {
-        let status = if tool_result.is_error {
-            crate::protocol::TaskStatus::Failed
-        } else {
-            crate::protocol::TaskStatus::Completed
-        };
+        // A tool result, `isError: true` included, completes the task;
+        // only a JSON-RPC error fails it.
         let envelope = task_store::TerminalEnvelope::success(
             serde_json::to_value(tool_result).unwrap_or(serde_json::json!({})),
         );
-        let _ = self
-            .task_store
-            .store_task_terminal(task_id, status, envelope);
+        let _ = self.task_store.store_task_terminal(
+            task_id,
+            crate::protocol::TaskStatus::Completed,
+            envelope,
+        );
         if let Some(owner) = resumed.origin.request_context.task_owner_key()
             && let Ok(record) = self.task_store.get_task(task_id, &owner)
         {
-            self.deliver_task_status_notification(resumed.session_id, &record.task);
+            self.deliver_task_status_notification(resumed.session_id, &record);
         }
     }
 
@@ -751,6 +851,9 @@ impl GatewayRuntime {
             }
             execution::PipelineOutcome::Suspended(server_request) => vec![server_request],
             execution::PipelineOutcome::SuspendedMulti(server_requests) => server_requests,
+            execution::PipelineOutcome::MissingCapability(missing) => {
+                return Some(missing.response(request_id.clone()));
+            }
         };
         let pipeline_id = execution_request.context.request_id.as_str().to_owned();
         if let Ok(Some(state)) = self.pipeline_store.load_pipeline(&pipeline_id) {
@@ -783,6 +886,61 @@ fn pipeline_gone(reply_id: Value) -> ProtocolHttpResponse {
         "pipeline execution state expired or already completed",
         None,
     )
+}
+
+/// The retry that carries the answers to a suspended pipeline (SEP-2322).
+pub(crate) struct ResumeRetry<'a> {
+    /// The surface and tool or prompt name the retry calls; it must be the
+    /// request that suspended. `None` for `tasks/update`, which names a
+    /// task rather than repeating a request.
+    pub retry_of: Option<(pipeline_store::PipelineSurface, &'a str)>,
+    /// The retry's `_meta` log level (SEP-2575).
+    pub request_log_level: Option<crate::protocol::v_2026_07_28::wire::meta::LogLevel>,
+}
+
+/// The `-32602` answer to a retry whose method or name is not the request
+/// that suspended `state`: a `requestState` resumes only the request it
+/// was issued for. A refusal commits nothing.
+fn reject_mismatched_retry(
+    state: &pipeline_store::PipelineExecutionState,
+    retry: &ResumeRetry<'_>,
+    reply_id: &Value,
+) -> Option<ProtocolHttpResponse> {
+    let (surface, name) = retry.retry_of?;
+    if surface == state.surface && name == state.tool_name {
+        return None;
+    }
+    Some(protocol_http_error(
+        400,
+        Some(reply_id.clone()),
+        crate::protocol::INVALID_PARAMS_CODE,
+        "requestState was issued for a different request; retry the original method and name",
+        None,
+    ))
+}
+
+/// The `-32602` answer to an accepted form-mode elicitation whose
+/// `content` does not fit the step's `requestedSchema`. A refusal commits
+/// nothing, so the client can answer again with the same `requestState`.
+fn refuse_unfit_elicitation_answer(
+    schema: &Value,
+    answer: Option<&Value>,
+    reply_id: &Value,
+) -> Option<ProtocolHttpResponse> {
+    let answer = answer?;
+    if answer.get("action").and_then(Value::as_str) != Some("accept") {
+        return None;
+    }
+    let empty = serde_json::json!({});
+    let content = answer.get("content").unwrap_or(&empty);
+    let reason = crate::config::elicitation::validate_elicitation_content(schema, content).err()?;
+    Some(protocol_http_error(
+        400,
+        Some(reply_id.clone()),
+        crate::protocol::INVALID_PARAMS_CODE,
+        format!("elicitation content does not match the requested schema: {reason}"),
+        None,
+    ))
 }
 
 /// What a resume needs of a pipeline after `resume_pipeline` consumed

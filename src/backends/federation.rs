@@ -77,6 +77,11 @@ pub struct FederatedCatalog {
     /// Compiled template matchers for `resources/read` URI routing.
     pub(crate) resource_template_routes: Vec<CompiledFederatedTemplate>,
     pub(crate) prompts: Vec<RegisteredPrompt>,
+    /// The compiled `inputSchema` of each federated tool, by client-facing
+    /// name. A schema that fails the safety checks or does not compile has
+    /// no entry: the upstream still validates its own arguments.
+    pub(crate) tool_validators:
+        std::collections::HashMap<String, std::sync::Arc<jsonschema::Validator>>,
 }
 
 impl FederatedCatalog {
@@ -121,7 +126,28 @@ impl FederatedCatalog {
                 .entry(resource.normalized_uri().to_owned())
                 .or_insert(position);
         }
+        let mut tool_validators = std::collections::HashMap::with_capacity(tools.len());
+        for tool in &tools {
+            if tool_validators.contains_key(&tool.descriptor.name) {
+                continue;
+            }
+            match crate::config::schema_safety::compile_checked(
+                &tool.descriptor.input_schema,
+                &format!("federated tool '{}' inputSchema", tool.descriptor.name),
+            ) {
+                Ok(validator) => {
+                    tool_validators
+                        .insert(tool.descriptor.name.clone(), std::sync::Arc::new(validator));
+                }
+                Err(e) => tracing::warn!(
+                    tool = %tool.descriptor.name,
+                    error = %e,
+                    "federated tool inputSchema is not checked before dispatch"
+                ),
+            }
+        }
         Self {
+            tool_validators,
             tools: tools
                 .into_iter()
                 .map(|t| RegisteredTool {

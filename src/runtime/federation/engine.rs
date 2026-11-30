@@ -97,6 +97,122 @@ async fn list_upstream_events(
     Ok(events)
 }
 
+/// The `inputSchema` of tool `upstream_name` as `upstream` lists it now.
+/// `None` when it no longer lists the tool, or lists it with `x-mcp-header`
+/// annotations a client refuses (SEP-2243).
+async fn relisted_input_schema(upstream: &dyn McpUpstream, upstream_name: &str) -> Option<Value> {
+    let tool = upstream
+        .list_tools()
+        .await
+        .ok()?
+        .into_iter()
+        .find(|tool| tool.name == upstream_name)?;
+    let schema = tool
+        .input_schema
+        .unwrap_or_else(|| json!({ "type": "object" }));
+    crate::protocol::v_2026_07_28::wire::x_mcp_header_violation(&schema)
+        .is_none()
+        .then_some(schema)
+}
+
+/// The client-credentials authorization extension (SEP-1046).
+const OAUTH_CLIENT_CREDENTIALS_EXTENSION: &str = "io.modelcontextprotocol/oauth-client-credentials";
+
+/// The credential issuer that redeems an ID-JAG (Cross App Access).
+const ID_JAG_ISSUER: &str = "dev.mcpg.credential.oauth-id-jag";
+
+/// The authorization extension the upstream credential of `auth` follows,
+/// declared to the upstream as a client capability: client credentials
+/// (SEP-1046), or Enterprise-Managed Authorization (SEP-990) for an ID-JAG
+/// issued through the `oauth-id-jag` issuer.
+fn auth_extension(auth: &AuthConfig) -> Option<&'static str> {
+    match auth.mode {
+        AuthMode::OauthClientCredentials => Some(OAUTH_CLIENT_CREDENTIALS_EXTENSION),
+        AuthMode::OauthImpersonation
+            if auth
+                .credential
+                .as_deref()
+                .and_then(|uri| uri.strip_prefix("cred://"))
+                .and_then(|rest| rest.split_once('/'))
+                .is_some_and(|(plugin_id, _)| plugin_id == ID_JAG_ISSUER) =>
+        {
+            Some(crate::runtime::authorization_server::EXTENSION_ID)
+        }
+        _ => None,
+    }
+}
+
+/// The upstream `icons` array (SEP-973) the gateway re-serves: each icon
+/// that parses and whose `src` is an `https://` URL or a `data:` URI, the
+/// rule configured icons follow. `None` when none is left.
+fn federated_icons(icons: Option<Value>) -> Option<Vec<crate::protocol::Icon>> {
+    let Value::Array(items) = icons? else {
+        return None;
+    };
+    let kept: Vec<crate::protocol::Icon> = items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<crate::protocol::Icon>(item).ok())
+        .filter(|icon| {
+            let src = icon.src.trim().to_ascii_lowercase();
+            src.starts_with("https://") || src.starts_with("data:")
+        })
+        .collect();
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// An upstream `annotations` object in the typed shape `T`; one that does
+/// not parse is left out.
+fn federated_annotations<T: serde::de::DeserializeOwned>(annotations: Option<Value>) -> Option<T> {
+    annotations.and_then(|value| serde_json::from_value(value).ok())
+}
+
+/// Why the federated name `name` cannot be served, or `None` when it keeps
+/// the SEP-986 tool-name format: 1 to 128 characters of `A-Z a-z 0-9 _ - .`.
+pub(crate) fn tool_name_violation(name: &str) -> Option<&'static str> {
+    if name.is_empty() {
+        return Some("the name is empty");
+    }
+    if name.len() > 128 {
+        return Some("the name is longer than 128 characters");
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Some("the name has a character other than A-Z, a-z, 0-9, `_`, `-` or `.`");
+    }
+    None
+}
+
+/// Whether the upstream tool `tool` of `fed` can be imported: its
+/// `x-mcp-header` annotations keep the transport's rules (SEP-2243) and
+/// its federated name `name` keeps the tool-name format (SEP-986). A tool
+/// that cannot is left out, with a warning naming it and why.
+fn admits_upstream_tool(fed: &FederationConfig, tool: &UpstreamTool, name: &str) -> bool {
+    if let Some(schema) = tool.input_schema.as_ref()
+        && let Some(violation) = crate::protocol::v_2026_07_28::wire::x_mcp_header_violation(schema)
+    {
+        tracing::warn!(
+            federation = %fed.name,
+            tool = %tool.name,
+            reason = %violation,
+            "the upstream's tool is left out: its x-mcp-header annotations break the transport's rules"
+        );
+        return false;
+    }
+    if let Some(reason) = tool_name_violation(name) {
+        tracing::warn!(
+            federation = %fed.name,
+            tool = %tool.name,
+            name = %name,
+            reason,
+            "the upstream's tool is left out: its federated name is not a valid MCP tool name"
+        );
+        return false;
+    }
+    true
+}
+
 /// Map an upstream resource URI to the gateway-side URI MCPG re-serves
 /// it under.
 ///
@@ -800,6 +916,7 @@ impl FederationEngine {
         let tools = listed_tools?
             .into_iter()
             .filter(|t| fed.filter.admits(&t.name))
+            .filter(|t| admits_upstream_tool(fed, t, &format!("{}{}", fed.tool_prefix(), t.name)))
             .map(|t| self.to_federated_tool(fed, t))
             .collect();
         let resources = listed_resources?
@@ -887,16 +1004,23 @@ impl FederationEngine {
         bearer_token: Option<String>,
     ) -> Result<UpstreamConnectOptions, UpstreamError> {
         // MCPG answers no server-to-client request for an upstream, so it
-        // advertises no client capability but MCP Apps (SEP-1865), which
-        // makes the upstream emit its UI-enabled tools; the import
-        // connection carries it too, since that is when tools are listed.
+        // advertises no client capability but extensions: MCP Apps
+        // (SEP-1865), which makes the upstream emit its UI-enabled tools
+        // (the import connection carries it too, since that is when tools
+        // are listed), and the authorization extension its credential mode
+        // uses.
         let mut client_capabilities = serde_json::Map::new();
+        let mut extensions = serde_json::Map::new();
         if self.apps_advertise_upstream {
-            let mut extensions = serde_json::Map::new();
             extensions.insert(
                 crate::protocol::shared::apps::EXTENSION_ID.to_owned(),
                 crate::protocol::shared::apps::capability_value(&[]),
             );
+        }
+        if let Some(extension) = auth_extension(&fed.upstream.auth) {
+            extensions.insert(extension.to_owned(), json!({}));
+        }
+        if !extensions.is_empty() {
             client_capabilities.insert("extensions".to_owned(), Value::Object(extensions));
         }
         let (url, tunnel_token) = self.resolve_upstream_url(fed)?;
@@ -1356,27 +1480,26 @@ impl FederationEngine {
         progress_token: Option<&Value>,
     ) -> Result<Value, UpstreamError> {
         let satellite = self.get_or_connect_satellite(source, caller).await?;
-        // The upstream tool's declared `inputSchema` drives SEP-2243
-        // `Mcp-Param-{Name}` promotion.
-        let input_schema = self.upstream_input_schema(source, upstream_name);
-        satellite
-            .call_tool_with(
-                upstream_name,
-                args,
-                &ToolCallOptions {
-                    input_schema: input_schema.as_ref(),
-                    progress_token,
-                    ..ToolCallOptions::default()
-                },
-            )
-            .await
+        self.dispatch_tool_call(
+            &satellite,
+            source,
+            upstream_name,
+            args,
+            progress_token,
+            None,
+            None,
+        )
+        .await
+        .map(|answer| answer.unwrap_or(Value::Null))
     }
 
     /// [`Self::call_tool`] that `cancel` ends. A cancel before the call goes
-    /// out sends nothing; a cancel while it runs stops the wait and sends
-    /// the upstream `notifications/cancelled` with the upstream request id.
-    /// `Ok(None)` is a cancelled call. With no `cancel`, the call runs to
-    /// its end.
+    /// out sends nothing; a cancel while it runs stops the wait and tells
+    /// the upstream as its transport cancels a request. `Ok(None)` is a
+    /// cancelled call. With no `cancel`, the call runs to its end. `meta`
+    /// holds request-scoped `params._meta` entries, the caller's trace
+    /// context (SEP-414) among them.
+    #[allow(clippy::too_many_arguments)]
     pub async fn call_tool_cancellable(
         &self,
         source: &str,
@@ -1384,31 +1507,76 @@ impl FederationEngine {
         args: Option<&Value>,
         caller: FederationCaller<'_>,
         progress_token: Option<&Value>,
+        meta: Option<&Value>,
         cancel: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<Option<Value>, UpstreamError> {
-        let Some(cancel) = cancel else {
-            return self
-                .call_tool(source, upstream_name, args, caller, progress_token)
-                .await
-                .map(Some);
-        };
-        if cancel.is_cancelled() {
+        if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
             return Ok(None);
         }
         let satellite = self.get_or_connect_satellite(source, caller).await?;
-        let input_schema = self.upstream_input_schema(source, upstream_name);
-        satellite
-            .call_tool_cancellable(
-                upstream_name,
-                args,
-                &ToolCallOptions {
-                    input_schema: input_schema.as_ref(),
-                    progress_token,
-                    ..ToolCallOptions::default()
-                },
-                Box::pin(cancel.cancelled()),
-            )
-            .await
+        self.dispatch_tool_call(
+            &satellite,
+            source,
+            upstream_name,
+            args,
+            progress_token,
+            meta,
+            cancel,
+        )
+        .await
+    }
+
+    /// One `tools/call` on `satellite`. The upstream tool's declared
+    /// `inputSchema` drives the SEP-2243 `Mcp-Param-{Name}` promotion; a
+    /// `HeaderMismatch` refusal lists the upstream's tools again and retries
+    /// once with the headers the current `inputSchema` calls for.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_tool_call(
+        &self,
+        satellite: &Arc<dyn McpUpstream>,
+        source: &str,
+        upstream_name: &str,
+        args: Option<&Value>,
+        progress_token: Option<&Value>,
+        meta: Option<&Value>,
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+    ) -> Result<Option<Value>, UpstreamError> {
+        let send = move |input_schema: Option<Value>| async move {
+            let options = ToolCallOptions {
+                input_schema: input_schema.as_ref(),
+                progress_token,
+                meta,
+                ..ToolCallOptions::default()
+            };
+            match cancel {
+                Some(cancel) => {
+                    satellite
+                        .call_tool_cancellable(
+                            upstream_name,
+                            args,
+                            &options,
+                            Box::pin(cancel.cancelled()),
+                        )
+                        .await
+                }
+                None => satellite
+                    .call_tool_with(upstream_name, args, &options)
+                    .await
+                    .map(Some),
+            }
+        };
+        match send(self.upstream_input_schema(source, upstream_name)).await {
+            Err(error)
+                if error.jsonrpc_code()
+                    == Some(i64::from(crate::protocol::HEADER_MISMATCH_CODE)) =>
+            {
+                match relisted_input_schema(satellite.as_ref(), upstream_name).await {
+                    Some(schema) => send(Some(schema)).await,
+                    None => Err(error),
+                }
+            }
+            other => other,
+        }
     }
 
     /// The declared `inputSchema` of a federated tool, looked up from the
@@ -1762,9 +1930,9 @@ impl FederationEngine {
                     .input_schema
                     .unwrap_or_else(|| json!({ "type": "object" })),
                 output_schema: tool.output_schema,
-                annotations: None,
+                annotations: federated_annotations(tool.annotations),
                 execution: None,
-                icons: None,
+                icons: federated_icons(tool.icons),
                 meta: Some(meta),
             },
             route: BackendInvocationRoute::Federated {
@@ -1790,8 +1958,8 @@ impl FederationEngine {
                 description: resource.description,
                 mime_type: resource.mime_type,
                 size: None,
-                icons: None,
-                annotations: None,
+                icons: federated_icons(resource.icons),
+                annotations: federated_annotations(resource.annotations),
                 // Preserve upstream `_meta` (notably SEP-1865
                 // `_meta.ui` carrying csp/permissions/domain) + tag
                 // the source. Operator CSP/permission policy is applied
@@ -1828,8 +1996,8 @@ impl FederationEngine {
                 title: tmpl.title,
                 description: tmpl.description,
                 mime_type: tmpl.mime_type,
-                annotations: None,
-                icons: None,
+                annotations: federated_annotations(tmpl.annotations),
+                icons: federated_icons(tmpl.icons),
                 // Preserve upstream `_meta` + tag the source. NOTE:
                 // unlike concrete `ui://` resources, a `ui://` resource
                 // *template* is not scheme-namespaced here — the read
@@ -1867,7 +2035,7 @@ impl FederationEngine {
                         required: a.required,
                     })
                     .collect(),
-                icons: None,
+                icons: federated_icons(prompt.icons),
                 meta: Some(merge_source_tag(prompt.meta, &fed.name)),
             },
             route: PromptRoute::Federated {
@@ -2339,6 +2507,7 @@ filter: {{ exclude_tools: ["internal_*"] }}
                 input_schema: Some(json!({"type": "object"})),
                 output_schema: None,
                 annotations: None,
+                icons: None,
                 meta: None,
             },
         );
@@ -2357,6 +2526,89 @@ filter: {{ exclude_tools: ["internal_*"] }}
             }
             other => panic!("expected Federated route, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn to_federated_tool_forwards_icons_and_annotations() {
+        let registry = CapabilityRegistry::default();
+        let engine = FederationEngine::new(
+            vec![],
+            registry.federated_overlay(),
+            empty_policy(),
+            "via-1",
+        );
+        let fed = fed_config("https://x/mcp");
+        let tool: UpstreamTool = serde_json::from_value(json!({
+            "name": "search",
+            "inputSchema": { "type": "object" },
+            "annotations": { "readOnlyHint": true, "title": "Search" },
+            "icons": [
+                { "src": "https://cdn.example/icon.png", "mimeType": "image/png" },
+                { "src": "http://cdn.example/plain.png" },
+                { "src": "javascript:alert(1)" },
+                { "src": "data:image/svg+xml;base64,PHN2Zy8+" },
+                { "sizes": ["48x48"] }
+            ]
+        }))
+        .unwrap();
+        let ft = engine.to_federated_tool(&fed, tool);
+        let annotations = ft.descriptor.annotations.expect("annotations forwarded");
+        assert_eq!(annotations.read_only_hint, Some(true));
+        let icons = ft.descriptor.icons.expect("icons forwarded");
+        let srcs: Vec<&str> = icons.iter().map(|icon| icon.src.as_str()).collect();
+        assert_eq!(
+            srcs,
+            [
+                "https://cdn.example/icon.png",
+                "data:image/svg+xml;base64,PHN2Zy8+"
+            ]
+        );
+        let only_http: UpstreamTool = serde_json::from_value(json!({
+            "name": "x", "icons": [{ "src": "http://cdn.example/plain.png" }]
+        }))
+        .unwrap();
+        assert!(
+            engine
+                .to_federated_tool(&fed, only_http)
+                .descriptor
+                .icons
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn federated_tool_names_follow_the_tool_name_format() {
+        assert_eq!(tool_name_violation("notion.search_v2-x"), None);
+        assert!(tool_name_violation("").is_some());
+        assert!(tool_name_violation("notion.has space").is_some());
+        assert!(tool_name_violation("notion/search").is_some());
+        assert!(tool_name_violation("notion.ünï").is_some());
+        assert_eq!(tool_name_violation(&"a".repeat(128)), None);
+        assert!(tool_name_violation(&"a".repeat(129)).is_some());
+
+        let fed = fed_config("https://x/mcp");
+        let tool = |name: &str, schema: Value| -> UpstreamTool {
+            serde_json::from_value(json!({ "name": name, "inputSchema": schema })).unwrap()
+        };
+        let plain = json!({ "type": "object" });
+        assert!(admits_upstream_tool(
+            &fed,
+            &tool("search", plain.clone()),
+            "notion.search"
+        ));
+        assert!(!admits_upstream_tool(
+            &fed,
+            &tool("bad name", plain),
+            "notion.bad name"
+        ));
+        let header_under_items = json!({ "type": "object", "properties": { "ids": {
+            "type": "array", "items": { "type": "string", "x-mcp-header": "Id" }
+        } } });
+        assert!(!admits_upstream_tool(
+            &fed,
+            &tool("search", header_under_items),
+            "notion.search"
+        ));
     }
 
     fn fed_config_with_resource_prefix(url: &str) -> FederationConfig {
@@ -2392,6 +2644,7 @@ import: {{ resources: true }}
                 input_schema: Some(json!({"type": "object"})),
                 output_schema: None,
                 annotations: None,
+                icons: None,
                 // SEP-1865 Apps metadata on the upstream tool.
                 meta: Some(json!({
                     "ui": { "resourceUri": "ui://srv/chart", "visibility": ["model", "app"] }
@@ -2426,6 +2679,8 @@ import: {{ resources: true }}
                 title: None,
                 description: None,
                 mime_type: Some("text/html;profile=mcp-app".into()),
+                annotations: None,
+                icons: None,
                 meta: Some(json!({ "ui": { "csp": { "connectDomains": ["api.example.com"] } } })),
             },
         );
@@ -2481,6 +2736,48 @@ import: {{ resources: true }}
     }
 
     #[test]
+    fn connect_opts_declares_the_authorization_extension_of_the_credential() {
+        let registry = CapabilityRegistry::default();
+        let engine =
+            FederationEngine::new(vec![], registry.federated_overlay(), empty_policy(), "via");
+        let with_auth = |auth: Value| -> FederationConfig {
+            serde_json::from_value(json!({
+                "name": "crm",
+                "upstream": { "url": "https://crm.example/mcp", "auth": auth }
+            }))
+            .expect("parse fed config")
+        };
+        let extensions = |fed: &FederationConfig| {
+            engine
+                .connect_opts(fed, None)
+                .expect("connect opts build")
+                .client_capabilities["extensions"]
+                .clone()
+        };
+        let client_credentials = with_auth(json!({
+            "mode": "oauth_client_credentials",
+            "credential": "cred://dev.mcpg.credential.oauth-client-credentials/crm"
+        }));
+        assert_eq!(
+            extensions(&client_credentials),
+            json!({ "io.modelcontextprotocol/oauth-client-credentials": {} })
+        );
+        let id_jag = with_auth(json!({
+            "mode": "oauth_impersonation",
+            "credential": "cred://dev.mcpg.credential.oauth-id-jag/crm"
+        }));
+        assert_eq!(
+            extensions(&id_jag),
+            json!({ "io.modelcontextprotocol/enterprise-managed-authorization": {} })
+        );
+        let token_exchange = with_auth(json!({
+            "mode": "oauth_impersonation",
+            "credential": "cred://dev.mcpg.credential.oauth-token-exchange/crm"
+        }));
+        assert_eq!(extensions(&token_exchange), Value::Null);
+    }
+
+    #[test]
     fn to_federated_resource_plain_uri_uses_string_prefix() {
         let registry = CapabilityRegistry::default();
         let engine = FederationEngine::new(
@@ -2498,6 +2795,8 @@ import: {{ resources: true }}
                 title: None,
                 description: None,
                 mime_type: Some("text/plain".into()),
+                annotations: None,
+                icons: None,
                 meta: None,
             },
         );
@@ -2540,6 +2839,140 @@ import: {{ resources: true }}
                 assert_eq!(upstream_name, "search");
             }
             other => panic!("expected Federated route, got {other:?}"),
+        }
+    }
+
+    /// What [`spec_rules_mock`] saw: the `tools/call` requests (headers and
+    /// body) and how many `tools/list` it answered.
+    #[derive(Clone, Default)]
+    struct SpecRulesSeen {
+        calls: Arc<Mutex<Vec<(axum::http::HeaderMap, Value)>>>,
+        lists: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    /// A mock upstream that lists one valid tool beside two a client must
+    /// leave out (an `x-mcp-header` under `items`, a name with a space), and
+    /// refuses the first `tools/call` with `HeaderMismatch`.
+    async fn spec_rules_mock(
+        axum::extract::State(seen): axum::extract::State<SpecRulesSeen>,
+        headers: axum::http::HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = body.get("id").cloned();
+        match method {
+            "server/discover" => Json(json!({
+                "jsonrpc": "2.0", "id": id, "result": discover_result(json!({ "tools": {} }))
+            }))
+            .into_response(),
+            "tools/list" => {
+                seen.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Json(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": { "tools": [
+                        { "name": "good", "inputSchema": { "type": "object", "properties": {
+                            "region": { "type": "string", "x-mcp-header": "Region" } } } },
+                        { "name": "bad_header", "inputSchema": { "type": "object", "properties": {
+                            "ids": { "type": "array",
+                                     "items": { "type": "string", "x-mcp-header": "Id" } } } } },
+                        { "name": "bad name", "inputSchema": { "type": "object" } }
+                    ] }
+                }))
+                .into_response()
+            }
+            "tools/call" => {
+                let first = {
+                    let mut calls = seen.calls.lock().unwrap();
+                    calls.push((headers, body.clone()));
+                    calls.len() == 1
+                };
+                if first {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(json!({ "jsonrpc": "2.0", "id": id, "error": {
+                            "code": -32020, "message": "header mismatch" } })),
+                    )
+                        .into_response();
+                }
+                Json(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "result": { "content": [{ "type": "text", "text": "ok" }] }
+                }))
+                .into_response()
+            }
+            _ => Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"nope"}}))
+                .into_response(),
+        }
+    }
+
+    #[tokio::test]
+    async fn import_leaves_out_tools_a_client_must_refuse() {
+        let seen = SpecRulesSeen::default();
+        let url = serve(
+            Router::new()
+                .route("/mcp", post(spec_rules_mock))
+                .with_state(seen),
+        )
+        .await;
+        let registry = CapabilityRegistry::default();
+        let engine = FederationEngine::new(
+            vec![fed_config(&url)],
+            registry.federated_overlay(),
+            empty_policy(),
+            "via-1",
+        );
+        engine.import_all().await;
+        let names: Vec<String> = registry.tools().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["notion.good"], "{names:?}");
+    }
+
+    #[tokio::test]
+    async fn a_header_mismatch_relists_and_retries_once_with_the_trace_context() {
+        let seen = SpecRulesSeen::default();
+        let url = serve(
+            Router::new()
+                .route("/mcp", post(spec_rules_mock))
+                .with_state(seen.clone()),
+        )
+        .await;
+        let registry = CapabilityRegistry::default();
+        let engine = FederationEngine::new(
+            vec![fed_config(&url)],
+            registry.federated_overlay(),
+            empty_policy(),
+            "via-1",
+        );
+        engine.import_all().await;
+        let trace_id = "0af7651916cd43dd8448eb211c80319c";
+        let meta = json!({
+            "traceparent": format!("00-{trace_id}-00f067aa0ba902b7-01"),
+            "baggage": "tenant=acme"
+        });
+        let result = engine
+            .call_tool_cancellable(
+                "notion",
+                "good",
+                Some(&json!({ "region": "eu" })),
+                caller(Some("sess-1"), None),
+                None,
+                Some(&meta),
+                None,
+            )
+            .await
+            .expect("the retried call answers")
+            .expect("not cancelled");
+        assert_eq!(result["content"][0]["text"], "ok");
+        assert_eq!(seen.lists.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let calls = seen.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "one retry");
+        for (headers, body) in calls.iter() {
+            assert_eq!(headers.get("mcp-param-region").unwrap(), "eu");
+            let sent = body["params"]["_meta"]["traceparent"].as_str().unwrap();
+            assert!(sent.contains(trace_id), "{sent}");
+            let header = headers.get("traceparent").unwrap().to_str().unwrap();
+            assert!(header.contains(trace_id), "{header}");
+            assert_eq!(body["params"]["_meta"]["baggage"], "tenant=acme");
+            assert_eq!(headers.get("baggage").unwrap(), "tenant=acme");
         }
     }
 
@@ -2856,6 +3289,7 @@ import: {{ resources: true }}
                     input_schema: Some(json!({ "type": "object" })),
                     output_schema: None,
                     annotations: None,
+                    icons: None,
                     meta: None,
                 },
             )
@@ -4403,6 +4837,8 @@ import: {{ resources: true }}
             title: None,
             description: None,
             mime_type: None,
+            annotations: None,
+            icons: None,
             meta: None,
         }
     }
@@ -4414,6 +4850,8 @@ import: {{ resources: true }}
             title: None,
             description: None,
             mime_type: None,
+            annotations: None,
+            icons: None,
             meta: None,
         }
     }
@@ -4596,6 +5034,7 @@ import: {{ resources: true }}
                     input_schema: Some(json!({"type": "object"})),
                     output_schema: None,
                     annotations: None,
+                    icons: None,
                     meta: None,
                 },
             )],
@@ -4607,6 +5046,8 @@ import: {{ resources: true }}
                     title: None,
                     description: None,
                     mime_type: None,
+                    annotations: None,
+                    icons: None,
                     meta: None,
                 },
             )],
@@ -4618,6 +5059,8 @@ import: {{ resources: true }}
                     title: None,
                     description: None,
                     mime_type: None,
+                    annotations: None,
+                    icons: None,
                     meta: None,
                 },
             )],
@@ -4628,6 +5071,7 @@ import: {{ resources: true }}
                     title: None,
                     description: None,
                     arguments: Vec::new(),
+                    icons: None,
                     meta: None,
                 },
             )],
@@ -4721,6 +5165,7 @@ import: {{ resources: true }}
                     title: None,
                     description: None,
                     arguments: Vec::new(),
+                    icons: None,
                     meta: None,
                 },
             )],

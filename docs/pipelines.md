@@ -349,6 +349,10 @@ sequence, which suspends/resumes one at a time (SEP-2322).
     - kind: elicitation
       correlation_token: confirm
       message: "Confirm the operation?"
+      requested_schema:                    # required: a gather elicitation is a form
+        type: object
+        properties:
+          confirmed: { type: boolean }
     - kind: sampling
       correlation_token: summary
       messages:

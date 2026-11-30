@@ -195,14 +195,14 @@ pub struct ServerConfig {
     /// provided elsewhere (an ingress/sidecar) or not required.
     #[serde(default = "crate::config::default_true")]
     pub access_log: bool,
-    /// Enforce the SEP-2575 per-request `_meta` identity triple
-    /// (`io.modelcontextprotocol/{protocolVersion, clientInfo,
-    /// clientCapabilities}`) on EVERY id-bearing request, not just
-    /// `server/discover`. When false (the default), only
-    /// `server/discover` requires the triple and other methods may carry
-    /// minimal `_meta`. Opt-in so clients that send only the protocol
-    /// version are served until they adopt the triple.
-    #[serde(default)]
+    /// Require the per-request `_meta` fields
+    /// (`io.modelcontextprotocol/protocolVersion` and
+    /// `io.modelcontextprotocol/clientCapabilities`) on every id-bearing
+    /// request. A request without them is refused with `-32602` and HTTP
+    /// `400`, as MCP `2026-07-28` requires. Set `false` only to serve
+    /// non-conformant clients that omit them; `server/discover` requires
+    /// them either way.
+    #[serde(default = "crate::config::default_true")]
     pub enforce_request_meta: bool,
     /// After boot (plugins loaded, config-origin `env://` / `${env.X}`
     /// secrets already captured by the env secret provider's snapshot),
@@ -304,7 +304,7 @@ impl Default for ServerConfig {
             aauth_resource_metadata: None,
             revalidate_mutated_tool_arguments: false,
             access_log: true,
-            enforce_request_meta: false,
+            enforce_request_meta: true,
             scrub_process_env_after_boot: false,
             max_sessions_per_tenant: 0,
             extra_resource_uri_schemes: Vec::new(),

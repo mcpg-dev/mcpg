@@ -282,7 +282,44 @@ pub struct BackendIconConfig {
     pub theme: Option<String>,
 }
 
+/// An absolute `http` or `https` URL with a host.
+pub fn is_web_url(text: &str) -> bool {
+    url::Url::parse(text).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+}
+
 impl BackendIconConfig {
+    /// Why the MCP `Icon` schema refuses this icon: a `src` that is not a
+    /// web URL or a `data:` URI, a size that is not `WxH` or `any`, or a
+    /// theme other than `dark` or `light`. `None` when it is valid.
+    pub fn problem(&self) -> Option<String> {
+        if !(is_web_url(&self.src) || self.src.starts_with("data:")) {
+            return Some(format!(
+                "src '{}' must be an http(s) URL or a data: URI",
+                self.src
+            ));
+        }
+        let size_ok = |s: &String| {
+            s == "any"
+                || s.split_once('x').is_some_and(|(w, h)| {
+                    !w.is_empty()
+                        && !h.is_empty()
+                        && w.bytes().all(|b| b.is_ascii_digit())
+                        && h.bytes().all(|b| b.is_ascii_digit())
+                })
+        };
+        if let Some(size) = self.sizes.iter().flatten().find(|s| !size_ok(s)) {
+            return Some(format!("size '{size}' must be WxH (e.g. 48x48) or 'any'"));
+        }
+        if let Some(theme) = self
+            .theme
+            .as_deref()
+            .filter(|t| *t != "dark" && *t != "light")
+        {
+            return Some(format!("theme '{theme}' must be 'light' or 'dark'"));
+        }
+        None
+    }
+
     pub fn to_protocol_icon(&self) -> crate::protocol::Icon {
         crate::protocol::Icon {
             src: self.src.clone(),
@@ -1005,7 +1042,9 @@ pub struct PipelineElicitationStepConfig {
     /// URL mode: URL the client should navigate the user to.
     #[serde(default)]
     pub url: Option<String>,
-    /// Presentation hint: `"inline"`, `"popup"`, or `"newWindow"`.
+    /// Presentation hint: `"inline"`, `"popup"`, or `"newWindow"`. The MCP
+    /// elicitation request has no presentation field, so the hint travels
+    /// as `_meta["dev.mcpg/presentationHint"]`.
     #[serde(default)]
     pub presentation_hint: Option<String>,
     /// Free-form `_meta` attached to the outgoing server request.
@@ -1054,11 +1093,15 @@ pub struct PipelineSamplingStepConfig {
     pub stop_sequences: Option<Vec<String>>,
     #[serde(default)]
     pub model_preferences: Option<serde_json::Value>,
-    /// Emission gated on the client advertising `sampling.tools`.
+    /// MCP `Tool` objects the model may call, each with a `name` and an
+    /// `inputSchema` of `type: object`. Emission gated on the client
+    /// advertising `sampling.tools`.
     #[serde(default)]
     pub tools: Option<Vec<serde_json::Value>>,
+    /// `{ mode: auto | required | none }`. Emission gated on the client
+    /// advertising `sampling.tools`.
     #[serde(default)]
-    pub tool_choice: Option<serde_json::Value>,
+    pub tool_choice: Option<crate::protocol::SamplingToolChoice>,
     #[serde(default)]
     pub meta: Option<serde_json::Value>,
     #[serde(default)]
@@ -1073,7 +1116,8 @@ pub struct PipelineSamplingStepConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct SamplingMessageConfig {
-    pub role: String,
+    /// `user` or `assistant`.
+    pub role: crate::protocol::SamplingRole,
     pub content: String,
 }
 

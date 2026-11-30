@@ -284,7 +284,9 @@ impl CapabilityRegistry {
                     let derived_input = binding_plugin_kind(&binding.backend)
                         .and_then(|kind| plugin_registry?.backend(kind))
                         .and_then(|plugin| plugin.input_schema(&binding.name));
-                    let input_schema = match (binding.input_schema.clone(), derived_input) {
+                    let has_declared_schema =
+                        binding.input_schema.is_some() || derived_input.is_some();
+                    let mut input_schema = match (binding.input_schema.clone(), derived_input) {
                         (Some(operator), Some(derived)) => {
                             mcpg_plugin_protocol::schema::merge_schema(derived, operator)
                         }
@@ -292,6 +294,24 @@ impl CapabilityRegistry {
                         (None, Some(derived)) => derived,
                         (None, None) => default_schema,
                     };
+                    // The MCP `Tool.inputSchema` is `type: "object"`; a plugin
+                    // that omits `type` gets it here.
+                    if let Some(map) = input_schema.as_object_mut() {
+                        match map.get("type") {
+                            None => {
+                                map.insert("type".to_owned(), Value::from("object"));
+                            }
+                            Some(t) if t != "object" => {
+                                tracing::error!(
+                                    binding = %binding.name,
+                                    schema_type = %t,
+                                    "input schema root is not type \"object\"; MCP clients \
+                                     may refuse the tool"
+                                );
+                            }
+                            Some(_) => {}
+                        }
+                    }
                     // Same composition for output schema (P9.12): the
                     // plugin (SQL) may derive one from prepared-statement
                     // column metadata; operator can override or extend.
@@ -307,6 +327,30 @@ impl CapabilityRegistry {
                             (None, Some(derived)) => Some(derived),
                             (None, None) => None,
                         };
+                    // The validator compiles the same composed schema that
+                    // `tools/list` advertises, so a plugin-derived `required`
+                    // field is enforced as well as advertised. Operator
+                    // schemas are compile-checked at config load; a failure
+                    // here comes from the plugin-derived part, which config
+                    // cannot fix, so it is logged loudly.
+                    if has_declared_schema {
+                        match crate::config::schema_safety::compile_checked(
+                            &input_schema,
+                            &format!("binding '{}' input_schema", binding.name),
+                        ) {
+                            Ok(validator) => {
+                                schema_validators.insert(binding.name.clone(), Arc::new(validator));
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    binding = %binding.name,
+                                    error = %e,
+                                    "input schema failed to compile at registration; tool will \
+                                     run UNVALIDATED — fix the plugin-derived schema"
+                                );
+                            }
+                        }
+                    }
                     let route = classify_behavioral_route(binding);
                     tools.push(RegisteredTool {
                         descriptor: ToolDescriptor {
@@ -323,31 +367,6 @@ impl CapabilityRegistry {
                         route,
                     });
 
-                    // Compile schema validator for bindings with explicit input_schema.
-                    // Operator-supplied schemas are already compile-checked
-                    // fail-closed at config-validate; a failure here can only
-                    // come from a plugin-derived schema, which the operator
-                    // cannot fix in config. Surface it loudly rather than
-                    // dropping the validator silently (which would leave the
-                    // tool running unvalidated — fail-open).
-                    if let Some(ref schema) = binding.input_schema {
-                        match crate::config::schema_safety::compile_checked(
-                            schema,
-                            &format!("binding '{}' input_schema", binding.name),
-                        ) {
-                            Ok(validator) => {
-                                schema_validators.insert(binding.name.clone(), Arc::new(validator));
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    binding = %binding.name,
-                                    error = %e,
-                                    "input schema failed to compile at registration; tool will \
-                                     run UNVALIDATED — fix the plugin-derived schema"
-                                );
-                            }
-                        }
-                    }
                     // Compile output schema validator for bindings
                     // with any effective output_schema — operator-
                     // supplied or plugin-derived (P9.12).
@@ -628,7 +647,9 @@ impl CapabilityRegistry {
         }
     }
 
-    /// Validate tool arguments against the binding's compiled JSON Schema.
+    /// Validate tool arguments against the tool's compiled JSON Schema: a
+    /// native binding's, or, for a name no binding holds, the federated
+    /// tool's imported `inputSchema`.
     /// Returns Ok(()) if no schema is registered for this tool (debug tools, bindings without explicit schema).
     /// Returns Err with a human-readable message if validation fails.
     pub fn validate_tool_arguments(
@@ -636,9 +657,23 @@ impl CapabilityRegistry {
         tool_name: &str,
         arguments: &Option<Value>,
     ) -> Result<(), String> {
-        let Some(validator) = self.schema_validators.get(tool_name) else {
+        if let Some(validator) = self.schema_validators.get(tool_name) {
+            return Self::validate_arguments_with(validator, arguments);
+        }
+        if self.tools.iter().any(|b| b.descriptor.name == tool_name) {
             return Ok(());
-        };
+        }
+        let federated = self.federated.load();
+        match federated.tool_validators.get(tool_name) {
+            Some(validator) => Self::validate_arguments_with(validator, arguments),
+            None => Ok(()),
+        }
+    }
+
+    fn validate_arguments_with(
+        validator: &jsonschema::Validator,
+        arguments: &Option<Value>,
+    ) -> Result<(), String> {
         let empty = Value::Object(serde_json::Map::new());
         let args = arguments.as_ref().unwrap_or(&empty);
         let result = validator.validate(args);
@@ -917,6 +952,23 @@ impl CapabilityRegistry {
             .iter()
             .find(|b| b.descriptor.name == name)
             .map(support)
+    }
+
+    /// True when the tool's `_meta.ui.visibility` limits it to the MCP App
+    /// (no `"model"` entry). False for an unknown tool.
+    pub fn tool_is_app_only(&self, name: &str) -> bool {
+        let app_only = |binding: &RegisteredTool| {
+            crate::protocol::shared::apps::tool_is_app_only(binding.descriptor.meta.as_ref())
+        };
+        if let Some(binding) = self.tools.iter().find(|b| b.descriptor.name == name) {
+            return app_only(binding);
+        }
+        self.federated
+            .load()
+            .tools
+            .iter()
+            .find(|b| b.descriptor.name == name)
+            .is_some_and(app_only)
     }
 
     pub fn prompt_route(&self, name: &str) -> Option<PromptRoute> {

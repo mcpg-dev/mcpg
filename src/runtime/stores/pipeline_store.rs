@@ -175,16 +175,26 @@ pub trait PipelineStore: Send + Sync + std::fmt::Debug {
     /// Delete a pending server request after handling.
     fn delete_pending_server_request(&self, server_request_id: &str) -> anyhow::Result<()>;
 
-    /// Store a notification in a session's backlog, in delivery order.
+    /// Store a notification in the backlog of the request `request_id` of a
+    /// session, in delivery order. A notification relates to the request
+    /// that produced it (SEP-2260), so the backlog is per request.
     fn store_pending_delivery(
         &self,
         session_id: &str,
+        request_id: &str,
         message: &DeliveryMessage,
     ) -> anyhow::Result<()>;
 
-    /// Load and delete all pending deliveries for a session, in the order
-    /// they were stored.
-    fn take_pending_deliveries(&self, session_id: &str) -> anyhow::Result<Vec<DeliveryMessage>>;
+    /// Load and delete the pending deliveries of one request of a session,
+    /// in the order they were stored.
+    fn take_pending_deliveries(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> anyhow::Result<Vec<DeliveryMessage>>;
+
+    /// Delete the pending deliveries of every request of a session, unread.
+    fn discard_session_deliveries(&self, session_id: &str) -> anyhow::Result<()>;
 
     /// The pipelines that have exceeded their whole-pipeline timeout.
     fn list_expired_pipelines(&self) -> anyhow::Result<Vec<PipelineExecutionState>>;
@@ -235,15 +245,15 @@ pub struct KvBackedPipelineStore {
     /// produced them may run.
     delivery_ttl: std::time::Duration,
     pending_request_ttl: std::time::Duration,
-    /// In-memory index of sessions that currently hold >=1 buffered delivery,
-    /// with the time of each one's last store. Lets the response hot path
-    /// skip the blocking `list_prefix` KV scan (a `block_in_place` that parks
-    /// a tokio worker) for the overwhelmingly common no-pending case.
-    /// Hydrated from KV at boot, set after a store, cleared (remove-first)
-    /// on a drain. A request drains the deliveries its own work stored on
-    /// this replica. An entry whose last store is older than `delivery_ttl`
-    /// names no live row, so it is pruned.
-    sessions_with_pending: dashmap::DashMap<String, std::time::Instant>,
+    /// In-memory index of the `(session, request)` pairs that currently hold
+    /// at least one buffered delivery, with the time of each one's last store. Lets
+    /// the response hot path skip the blocking `list_prefix` KV scan (a
+    /// `block_in_place` that parks a tokio worker) for the overwhelmingly
+    /// common no-pending case. Hydrated from KV at boot, set after a store,
+    /// cleared (remove-first) on a drain. A request drains the deliveries
+    /// its own work stored on this replica. An entry whose last store is
+    /// older than `delivery_ttl` names no live row, so it is pruned.
+    sessions_with_pending: dashmap::DashMap<(String, String), std::time::Instant>,
     /// When `sessions_with_pending` was last pruned.
     last_pending_prune: parking_lot::Mutex<std::time::Instant>,
 }
@@ -269,11 +279,8 @@ impl KvBackedPipelineStore {
         let now = std::time::Instant::now();
         if let Ok(entries) = Self::block(async { state.list_prefix("delivery:", 4096).await }) {
             for (key, _) in entries {
-                if let Some((sid, _)) = key
-                    .strip_prefix("delivery:")
-                    .and_then(|rest| rest.split_once(':'))
-                {
-                    sessions_with_pending.insert(sid.to_owned(), now);
+                if let Some((sid, request)) = Self::delivery_key_owner(&key) {
+                    sessions_with_pending.insert((sid, request), now);
                 }
             }
         }
@@ -334,11 +341,32 @@ impl KvBackedPipelineStore {
             })
             .collect())
     }
-    fn delivery_key(session_id: &str, delivery_id: &str) -> String {
-        format!("delivery:{session_id}:{delivery_id}")
+    /// `delivery:{session}:{request}:{delivery_id}`. The request id is
+    /// base64url-encoded, so it holds no `:` and no request's prefix starts
+    /// another's.
+    fn delivery_key(session_id: &str, request_id: &str, delivery_id: &str) -> String {
+        format!(
+            "{}{delivery_id}",
+            Self::delivery_request_prefix(session_id, request_id)
+        )
+    }
+    fn delivery_request_prefix(session_id: &str, request_id: &str) -> String {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(request_id);
+        format!("delivery:{session_id}:{encoded}:")
     }
     fn delivery_session_prefix(session_id: &str) -> String {
         format!("delivery:{session_id}:")
+    }
+    /// The `(session, request)` a delivery row key belongs to.
+    fn delivery_key_owner(key: &str) -> Option<(String, String)> {
+        use base64::Engine as _;
+        let (session, rest) = key.strip_prefix("delivery:")?.split_once(':')?;
+        let (encoded, _) = rest.split_once(':')?;
+        let request = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(encoded)
+            .ok()?;
+        Some((session.to_owned(), String::from_utf8(request).ok()?))
     }
     /// Per-session atomic sequence counter behind every delivery id.
     /// Deliberately OUTSIDE the `delivery:` namespace so backlog listings
@@ -380,17 +408,16 @@ impl KvBackedPipelineStore {
         self.sessions_with_pending.len()
     }
 
-    /// Read, decode, delete and return the session's buffered deliveries in
-    /// sequence order.
-    fn drain_pending_deliveries(&self, session_id: &str) -> anyhow::Result<Vec<DeliveryMessage>> {
-        let prefix = Self::delivery_session_prefix(session_id);
+    /// Read, decode, delete and return the buffered deliveries under the key
+    /// prefix `prefix` in sequence order.
+    fn drain_pending_deliveries(&self, prefix: &str) -> anyhow::Result<Vec<DeliveryMessage>> {
         Self::block(async {
             // Sort by key — `store_pending_delivery` prefixes the
             // delivery id with a monotonic sequence so lex sort
             // recovers delivery order. `list_prefix` itself does
             // not promise an order (e.g. DashMap-backed `MemoryKv`
             // iterates by shard).
-            let mut entries = self.state.list_prefix(&prefix, 1024).await?;
+            let mut entries = self.state.list_prefix(prefix, 1024).await?;
             entries.sort_by(|(a, _), (b, _)| a.cmp(b));
             let mut messages = Vec::with_capacity(entries.len());
             for (key, value) in entries {
@@ -586,6 +613,7 @@ impl PipelineStore for KvBackedPipelineStore {
     fn store_pending_delivery(
         &self,
         session_id: &str,
+        request_id: &str,
         message: &DeliveryMessage,
     ) -> anyhow::Result<()> {
         // Prefix the delivery id with a coordinator-monotonic 20-digit
@@ -603,7 +631,7 @@ impl PipelineStore for KvBackedPipelineStore {
                 .incr(&seq_key, 1, Some(self.delivery_ttl))
                 .await?;
             let delivery_id = format!("{seq:020}-{}", uuid::Uuid::new_v4());
-            let key = Self::delivery_key(session_id, &delivery_id);
+            let key = Self::delivery_key(session_id, request_id, &delivery_id);
             self.state
                 .put(&key, bytes::Bytes::from(bytes), Some(self.delivery_ttl))
                 .await
@@ -611,22 +639,45 @@ impl PipelineStore for KvBackedPipelineStore {
         .map_err(|e| anyhow::anyhow!("kv store_pending_delivery: {e}"))?;
         // Mark AFTER the put is durable so the index never claims a delivery
         // exists before it does.
-        self.sessions_with_pending
-            .insert(session_id.to_owned(), std::time::Instant::now());
+        self.sessions_with_pending.insert(
+            (session_id.to_owned(), request_id.to_owned()),
+            std::time::Instant::now(),
+        );
         self.prune_pending_index();
         Ok(())
     }
 
-    fn take_pending_deliveries(&self, session_id: &str) -> anyhow::Result<Vec<DeliveryMessage>> {
+    fn take_pending_deliveries(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> anyhow::Result<Vec<DeliveryMessage>> {
         // Remove-first gate: skip the blocking KV scan (a worker-parking
-        // `block_in_place`) when this session has no buffered deliveries — the
+        // `block_in_place`) when this request has no buffered deliveries — the
         // common case on the tools/call hot path. Removing before the scan
         // keeps a concurrent `store_pending_delivery` (which re-inserts) from
         // being dropped.
-        if self.sessions_with_pending.remove(session_id).is_none() {
+        if self
+            .sessions_with_pending
+            .remove(&(session_id.to_owned(), request_id.to_owned()))
+            .is_none()
+        {
             return Ok(Vec::new());
         }
-        self.drain_pending_deliveries(session_id)
+        self.drain_pending_deliveries(&Self::delivery_request_prefix(session_id, request_id))
+    }
+
+    fn discard_session_deliveries(&self, session_id: &str) -> anyhow::Result<()> {
+        let mut held = false;
+        self.sessions_with_pending.retain(|(session, _), _| {
+            let ours = session == session_id;
+            held |= ours;
+            !ours
+        });
+        if held {
+            self.drain_pending_deliveries(&Self::delivery_session_prefix(session_id))?;
+        }
+        Ok(())
     }
 
     fn list_expired_pipelines(&self) -> anyhow::Result<Vec<PipelineExecutionState>> {
@@ -903,13 +954,73 @@ mod tests {
             kind: DeliveryKind::ProgressNotification,
             jsonrpc_message: serde_json::json!({"method": "notifications/progress"}),
         };
-        store.store_pending_delivery("sess-1", &msg).unwrap();
-        store.store_pending_delivery("sess-1", &msg).unwrap();
-        let taken = store.take_pending_deliveries("sess-1").unwrap();
+        store
+            .store_pending_delivery("sess-1", "req-1", &msg)
+            .unwrap();
+        store
+            .store_pending_delivery("sess-1", "req-1", &msg)
+            .unwrap();
+        let taken = store.take_pending_deliveries("sess-1", "req-1").unwrap();
         assert_eq!(taken.len(), 2);
         // Second take returns empty
-        let taken2 = store.take_pending_deliveries("sess-1").unwrap();
+        let taken2 = store.take_pending_deliveries("sess-1", "req-1").unwrap();
         assert!(taken2.is_empty());
+    }
+
+    /// Two requests of one session each drain only their own backlog.
+    #[test]
+    fn pending_deliveries_are_kept_per_request() {
+        let store = KvBackedPipelineStore::new_in_memory();
+        for marker in 0..4u64 {
+            let request = if marker % 2 == 0 { "req-a" } else { "req-b" };
+            store
+                .store_pending_delivery(
+                    "sess-1",
+                    request,
+                    &delivery(DeliveryKind::Notification, marker),
+                )
+                .unwrap();
+        }
+        // A request id that holds `:` stays inside its own prefix.
+        store
+            .store_pending_delivery("sess-1", "req:a", &delivery(DeliveryKind::Notification, 9))
+            .unwrap();
+        let a = store.take_pending_deliveries("sess-1", "req-a").unwrap();
+        assert_eq!(markers(&a), vec![0, 2]);
+        let b = store.take_pending_deliveries("sess-1", "req-b").unwrap();
+        assert_eq!(markers(&b), vec![1, 3]);
+        assert!(
+            store
+                .take_pending_deliveries("sess-2", "req-a")
+                .unwrap()
+                .is_empty()
+        );
+        store.discard_session_deliveries("sess-1").unwrap();
+        assert_eq!(store.sessions_with_pending(), 0);
+        assert!(
+            store
+                .take_pending_deliveries("sess-1", "req:a")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// A restarted replica's index names every `(session, request)` pair the
+    /// KV still holds rows for.
+    #[test]
+    fn the_pending_index_hydrates_per_request() {
+        let (a, _) = replica_pair();
+        let shared = std::sync::Arc::clone(&a.state);
+        a.store_pending_delivery("sess-1", "req-a", &delivery(DeliveryKind::Notification, 1))
+            .unwrap();
+        a.store_pending_delivery("sess-1", "req-b", &delivery(DeliveryKind::Notification, 2))
+            .unwrap();
+        let restarted = KvBackedPipelineStore::new(shared);
+        assert_eq!(restarted.sessions_with_pending(), 2);
+        let b = restarted
+            .take_pending_deliveries("sess-1", "req-b")
+            .unwrap();
+        assert_eq!(markers(&b), vec![2]);
     }
 
     /// A session whose deliveries all expired leaves the index at the next
@@ -923,20 +1034,23 @@ mod tests {
             jsonrpc_message: serde_json::json!({"method": "notifications/message"}),
         };
         for session in ["gone-1", "gone-2", "gone-3"] {
-            store.store_pending_delivery(session, &msg).unwrap();
+            store.store_pending_delivery(session, "req", &msg).unwrap();
         }
         assert_eq!(store.sessions_with_pending(), 3);
         std::thread::sleep(std::time::Duration::from_millis(40));
         if let Some(due) = std::time::Instant::now().checked_sub(PENDING_PRUNE_INTERVAL) {
             *store.last_pending_prune.lock() = due;
         }
-        store.store_pending_delivery("live", &msg).unwrap();
+        store.store_pending_delivery("live", "req", &msg).unwrap();
         assert_eq!(
             store.sessions_with_pending(),
             1,
             "only the session stored to now stays"
         );
-        assert_eq!(store.take_pending_deliveries("live").unwrap().len(), 1);
+        assert_eq!(
+            store.take_pending_deliveries("live", "req").unwrap().len(),
+            1
+        );
     }
 
     fn delivery(kind: DeliveryKind, marker: u64) -> DeliveryMessage {
@@ -976,10 +1090,14 @@ mod tests {
         for marker in 0..6u64 {
             let store = if marker % 2 == 0 { &a } else { &b };
             store
-                .store_pending_delivery("sess-x", &delivery(DeliveryKind::Notification, marker))
+                .store_pending_delivery(
+                    "sess-x",
+                    "req-x",
+                    &delivery(DeliveryKind::Notification, marker),
+                )
                 .unwrap();
         }
-        let drained = b.take_pending_deliveries("sess-x").unwrap();
+        let drained = b.take_pending_deliveries("sess-x", "req-x").unwrap();
         assert_eq!(markers(&drained), vec![0, 1, 2, 3, 4, 5]);
     }
 
@@ -988,10 +1106,14 @@ mod tests {
         let store = KvBackedPipelineStore::new_in_memory();
         for marker in 0..4u64 {
             store
-                .store_pending_delivery("sess-1", &delivery(DeliveryKind::Notification, marker))
+                .store_pending_delivery(
+                    "sess-1",
+                    "req-1",
+                    &delivery(DeliveryKind::Notification, marker),
+                )
                 .unwrap();
         }
-        let drained = store.take_pending_deliveries("sess-1").unwrap();
+        let drained = store.take_pending_deliveries("sess-1", "req-1").unwrap();
         assert_eq!(markers(&drained), vec![0, 1, 2, 3]);
     }
 

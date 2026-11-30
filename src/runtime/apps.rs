@@ -1,6 +1,27 @@
 use super::*;
 
+/// True when the request's client capabilities declare the
+/// `io.modelcontextprotocol/ui` extension at a revision this build
+/// implements: the client is an MCP Apps host.
+pub(crate) fn client_declared_apps_extension(ctx: &RequestContext) -> bool {
+    ctx.request_capabilities.as_ref().is_some_and(|caps| {
+        caps.supported_extension(crate::protocol::shared::apps::EXTENSION_ID)
+            .is_some()
+    })
+}
+
 impl GatewayRuntime {
+    /// True when `tool` is app-only (`_meta.ui.visibility` without
+    /// `"model"`) and the caller is no MCP Apps host. Such a client would
+    /// hand the tool to its model, so it neither lists nor calls it.
+    pub(crate) fn tool_hidden_from_non_apps_client(
+        &self,
+        ctx: &RequestContext,
+        tool: &str,
+    ) -> bool {
+        !client_declared_apps_extension(ctx) && self.capability_registry.tool_is_app_only(tool)
+    }
+
     pub fn set_apps_config(
         &mut self,
         federate_upstream: bool,

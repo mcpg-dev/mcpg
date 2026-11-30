@@ -214,34 +214,32 @@ pub(crate) fn retry_after_data(data: Option<Value>, secs: u64) -> Option<Value> 
     Some(Value::Object(object))
 }
 
-/// Fallback relative well-known path used when no canonical PRM `resource`
-/// is configured.
-pub(crate) const RELATIVE_PRM_PATH: &str = "/.well-known/oauth-protected-resource";
+/// The `scope` a protected resource never asks for: a refresh token is the
+/// client's concern, not a requirement of the resource.
+pub(crate) const OFFLINE_ACCESS_SCOPE: &str = "offline_access";
 
 /// Resolve the absolute `resource_metadata` URL advertised in
 /// `WWW-Authenticate` challenges. RFC 9728 wants the absolute well-known
 /// URL; we derive it from the configured resource identifier bound to the
 /// hostname the request arrived on (`request_host`, see [`request_host`]),
-/// falling back to the canonical `resource`. When no
-/// `resource_metadata.resource` is configured we fall back to the relative
-/// root path (back-compat with deployments that haven't set a canonical
-/// resource yet).
+/// falling back to the canonical `resource`. `None` without
+/// `resource_metadata`: the well-known document is not served then, so a
+/// challenge names no pointer.
 pub(crate) fn resource_metadata_url(
     config: &crate::config::AppConfig,
     request_host: Option<&str>,
-) -> String {
+) -> Option<String> {
     config
         .governance
         .access
         .resource_metadata
         .as_ref()
         .map(|rm| rm.well_known_url_for_host(request_host))
-        .unwrap_or_else(|| RELATIVE_PRM_PATH.to_owned())
 }
 
 /// The `scope` an unauthenticated 401 challenge names: the resource's
-/// `scopes_supported` that are valid scope tokens, space-separated. `None`
-/// when there are none.
+/// `scopes_supported` that are valid scope tokens, `offline_access`
+/// excluded, space-separated. `None` when there are none.
 pub(crate) fn challenge_scope(config: &crate::config::AppConfig) -> Option<String> {
     config
         .governance
@@ -252,11 +250,29 @@ pub(crate) fn challenge_scope(config: &crate::config::AppConfig) -> Option<Strin
             rm.scopes_supported
                 .iter()
                 .map(String::as_str)
-                .filter(|scope| is_scope_token(scope))
+                .filter(|scope| is_scope_token(scope) && *scope != OFFLINE_ACCESS_SCOPE)
                 .collect::<Vec<_>>()
                 .join(" ")
         })
         .filter(|scope| !scope.is_empty())
+}
+
+/// A challenge in `scheme` with `params`, the auth-params that are set,
+/// comma-separated (RFC 9110 §11.6.1). A scheme with no params stands
+/// alone.
+fn challenge_value(scheme: &str, params: &[Option<String>]) -> Option<HeaderValue> {
+    let params: Vec<&str> = params.iter().flatten().map(String::as_str).collect();
+    let value = if params.is_empty() {
+        scheme.to_owned()
+    } else {
+        format!("{scheme} {}", params.join(", "))
+    };
+    HeaderValue::from_str(&value).ok()
+}
+
+/// The `name="value"` auth-param, with the value quote-sanitized.
+fn quoted_param(name: &str, value: &str) -> String {
+    format!("{name}=\"{}\"", sanitize_header_quotes(value))
 }
 
 /// RFC 6749 §3.3 `scope-token`: `1*( %x21 / %x23-5B / %x5D-7E )`, the
@@ -347,7 +363,9 @@ pub(crate) fn with_resource_metadata_pointer(mut response: Response, url: &str) 
 ///   `None` (unknown) never lifts.
 ///
 /// `resource_metadata` is the absolute well-known URL (see
-/// [`resource_metadata_url`]). The internal scope header is always
+/// [`resource_metadata_url`]); an empty one names no pointer, for a
+/// gateway that serves no protected resource metadata. The internal scope
+/// header is always
 /// stripped, even on paths that mint no challenge, so it never reaches the
 /// wire.
 ///
@@ -407,35 +425,28 @@ pub(crate) fn with_www_authenticate_challenge(
     }
 
     let status = response.status();
+    let pointer = (!resource_metadata.is_empty())
+        .then(|| quoted_param("resource_metadata", resource_metadata));
+    let error = |code: &str| Some(quoted_param("error", code));
+    let scope_param = |scope: &str| Some(quoted_param("scope", scope));
     let header_value = if status == axum::http::StatusCode::UNAUTHORIZED {
-        // Quote-sanitize the URL so the header value stays well-formed.
-        let url = sanitize_header_quotes(resource_metadata);
-        let bare = || HeaderValue::from_str(&format!("Bearer resource_metadata=\"{url}\"")).ok();
+        let bare = || challenge_value("Bearer", std::slice::from_ref(&pointer));
         // A 401 always carries a challenge (RFC 9110 §15.5.2): one whose
         // scope cannot be sent in a header falls back to the bare form.
         match &insufficient_scope {
-            Some(scope) => {
-                let scope = sanitize_header_quotes(scope);
-                HeaderValue::from_str(&format!(
-                    "Bearer resource_metadata=\"{url}\", error=\"insufficient_scope\", scope=\"{scope}\""
-                ))
-                .ok()
-                .or_else(|| {
-                    HeaderValue::from_str(&format!(
-                        "Bearer resource_metadata=\"{url}\", error=\"insufficient_scope\""
-                    ))
-                    .ok()
-                })
-                .or_else(bare)
-            }
+            Some(scope) => challenge_value(
+                "Bearer",
+                &[
+                    pointer.clone(),
+                    error("insufficient_scope"),
+                    scope_param(scope),
+                ],
+            )
+            .or_else(|| challenge_value("Bearer", &[pointer.clone(), error("insufficient_scope")]))
+            .or_else(bare),
             None => match scope {
                 Some(scope) => {
-                    let scope = sanitize_header_quotes(scope);
-                    HeaderValue::from_str(&format!(
-                        "Bearer resource_metadata=\"{url}\", scope=\"{scope}\""
-                    ))
-                    .ok()
-                    .or_else(bare)
+                    challenge_value("Bearer", &[pointer.clone(), scope_param(scope)]).or_else(bare)
                 }
                 None => bare(),
             },
@@ -447,20 +458,16 @@ pub(crate) fn with_www_authenticate_challenge(
         // instead (PAP §6).
         match &insufficient_scope {
             _ if sign_in_required => {
-                let url = sanitize_header_quotes(resource_metadata);
-                HeaderValue::from_str(&format!(
-                    "Bearer resource_metadata=\"{url}\", error=\"sign_in_required\""
-                ))
-                .ok()
+                challenge_value("Bearer", &[pointer.clone(), error("sign_in_required")])
             }
-            Some(scope) => {
-                let url = sanitize_header_quotes(resource_metadata);
-                let scope = sanitize_header_quotes(scope);
-                HeaderValue::from_str(&format!(
-                    "Bearer resource_metadata=\"{url}\", error=\"insufficient_scope\", scope=\"{scope}\""
-                ))
-                .ok()
-            }
+            Some(scope) => challenge_value(
+                "Bearer",
+                &[
+                    pointer.clone(),
+                    error("insufficient_scope"),
+                    scope_param(scope),
+                ],
+            ),
             None => None,
         }
     } else {
@@ -484,16 +491,14 @@ pub(crate) fn with_www_authenticate_challenge(
     if status == axum::http::StatusCode::UNAUTHORIZED
         && !dpop_caller
         && let Some(dpop) = dpop.filter(|dpop| dpop.required)
+        && let Some(value) = challenge_value(
+            DPOP_SCHEME,
+            &[Some(quoted_param("algs", dpop.algs)), pointer],
+        )
     {
-        let url = sanitize_header_quotes(resource_metadata);
-        if let Ok(value) = HeaderValue::from_str(&format!(
-            "{DPOP_SCHEME} algs=\"{}\", resource_metadata=\"{url}\"",
-            dpop.algs
-        )) {
-            response
-                .headers_mut()
-                .append(axum::http::header::WWW_AUTHENTICATE, value);
-        }
+        response
+            .headers_mut()
+            .append(axum::http::header::WWW_AUTHENTICATE, value);
     }
     response
 }
@@ -510,8 +515,13 @@ pub(crate) fn without_internal_headers(mut response: Response) -> Response {
 /// `challenge`, a `Bearer …` challenge, in the `DPoP` scheme with `algs`
 /// (RFC 9449 §7.1).
 fn in_dpop_scheme(challenge: &HeaderValue, algs: &str) -> Option<HeaderValue> {
-    let params = challenge.to_str().ok()?.strip_prefix("Bearer ")?;
-    HeaderValue::from_str(&format!("{DPOP_SCHEME} {params}, algs=\"{algs}\"")).ok()
+    let params = challenge
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer")?
+        .trim_start();
+    let params = (!params.is_empty()).then(|| params.to_owned());
+    challenge_value(DPOP_SCHEME, &[params, Some(quoted_param("algs", algs))])
 }
 
 /// What the AAuth challenge needs: the resource role (its `access_mode`,

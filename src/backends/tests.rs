@@ -189,6 +189,66 @@ fn federated_entry_cannot_shadow_a_native_name_in_listings() {
     );
 }
 
+/// A federated tool's arguments are checked against the `inputSchema` it
+/// was imported with, so a bad call is a tool error before any upstream
+/// round trip.
+#[test]
+fn federated_tool_arguments_are_checked_against_the_imported_schema() {
+    let registry = CapabilityRegistry::new(
+        false,
+        DebugToolBackends::default(),
+        DebugToolExposure::default(),
+        &[],
+        &[],
+        &[],
+        &[],
+        None,
+    );
+    let descriptor = ToolDescriptor {
+        name: "up.search".to_owned(),
+        title: None,
+        description: "search".to_owned(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": { "q": { "type": "string" } },
+            "required": ["q"]
+        }),
+        output_schema: None,
+        annotations: None,
+        execution: None,
+        icons: None,
+        meta: None,
+    };
+    registry
+        .federated_overlay()
+        .store(std::sync::Arc::new(FederatedCatalog::from_parts(
+            vec![crate::backends::federation::FederatedTool {
+                descriptor,
+                route: BackendInvocationRoute::Federated {
+                    source: "up".to_owned(),
+                    upstream_name: "search".to_owned(),
+                },
+            }],
+            vec![],
+            vec![],
+            vec![],
+        )));
+    assert!(
+        registry
+            .validate_tool_arguments("up.search", &Some(serde_json::json!({ "q": "x" })))
+            .is_ok()
+    );
+    let error = registry
+        .validate_tool_arguments("up.search", &Some(serde_json::json!({ "q": 7 })))
+        .unwrap_err();
+    assert!(error.contains("arguments validation failed"), "{error}");
+    assert!(
+        registry
+            .validate_tool_arguments("up.search", &None)
+            .is_err()
+    );
+}
+
 /// A URI that two federations both list is read from the first one that
 /// lists it, whichever spelling of the URI the client sends, and a URI no
 /// federation lists does not route.
@@ -1909,6 +1969,48 @@ fn input_schema_falls_back_to_operator_when_plugin_returns_none() {
         .unwrap()
         .input_schema;
     assert_eq!(schema["properties"]["id"]["type"], "integer");
+}
+
+/// A `required` field that only the plugin-derived schema declares is
+/// enforced on `tools/call`, not only advertised in `tools/list`.
+#[test]
+fn plugin_derived_required_field_is_enforced() {
+    let plugin_reg = registry_with_fake_sql(Some((
+        "orders.lookup",
+        serde_json::json!({
+            "properties": {"tenant": {"type": "string"}},
+            "required": ["tenant"]
+        }),
+    )));
+    let binding = sql_binding("orders.lookup");
+    let reg = CapabilityRegistry::new(
+        false,
+        DebugToolBackends::default(),
+        DebugToolExposure::default(),
+        &[binding],
+        &[],
+        &[],
+        &[],
+        Some(&plugin_reg),
+    );
+    let tools = reg.tools();
+    let schema = &tools
+        .iter()
+        .find(|t| t.name == "orders.lookup")
+        .unwrap()
+        .input_schema;
+    assert_eq!(schema["type"], "object");
+    let missing = reg
+        .validate_tool_arguments("orders.lookup", &Some(serde_json::json!({})))
+        .unwrap_err();
+    assert!(missing.contains("tenant"), "{missing}");
+    assert!(
+        reg.validate_tool_arguments(
+            "orders.lookup",
+            &Some(serde_json::json!({"tenant": "acme"}))
+        )
+        .is_ok()
+    );
 }
 
 /// The `Mcp-Param-{Name}` check of a `tools/call` reads the schema the

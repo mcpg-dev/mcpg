@@ -693,7 +693,8 @@ fn extract_inbound_bearer(headers: &HeaderMap) -> Option<String> {
 fn extract_trace_context(headers: &HeaderMap) -> Option<crate::transports::TraceContext> {
     let traceparent = headers.get("traceparent").and_then(|v| v.to_str().ok())?;
     let tracestate = headers.get("tracestate").and_then(|v| v.to_str().ok());
-    crate::transports::TraceContext::parse(traceparent, tracestate)
+    let baggage = headers.get("baggage").and_then(|v| v.to_str().ok());
+    Some(crate::transports::TraceContext::parse(traceparent, tracestate)?.with_baggage(baggage))
 }
 
 /// Resolve a header-asserted or anonymous identity from the request

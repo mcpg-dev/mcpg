@@ -82,6 +82,18 @@ impl FederationConfig {
         self.governance.validate(&path)?;
         self.upstream.validate(&path)?;
         self.import.validate(&path)?;
+        // SEP-986: a tool name is 1 to 128 characters of `A-Z a-z 0-9 _ - .`,
+        // so a prefix holds only those and leaves room for one character.
+        if let Some(prefix) = &self.naming.tool_prefix
+            && (prefix.len() > 127
+                || !prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
+        {
+            bail!(
+                "{path}.naming.tool_prefix: `{prefix}` would not make valid tool names (at most 127 characters of letters, digits, `_`, `-` and `.`)"
+            );
+        }
         if self.import.events {
             if matches!(self.upstream.transport, UpstreamTransport::Stdio) {
                 bail!(
@@ -1312,6 +1324,25 @@ upstream:
         assert!(!f.admits_event("issues.deleted"));
         assert!(!f.admits_event("search"));
         assert!(FilterConfig::default().admits_event("anything"));
+    }
+
+    #[test]
+    fn a_tool_prefix_must_make_valid_tool_names() {
+        let with = |naming: &str| {
+            cfg(&format!(
+                "name: gh\nupstream: {{ url: \"https://gh.example/mcp\" }}\nnaming: {naming}"
+            ))
+            .validate()
+        };
+        with(r#"{ tool_prefix: "gh_v1.x-" }"#).expect("a valid tool prefix");
+        for bad in [r#""gh/""#, r#""gh: ""#, r#""ünï.""#] {
+            let error = with(&format!("{{ tool_prefix: {bad} }}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("naming.tool_prefix"), "{error}");
+        }
+        let long = "a".repeat(128);
+        assert!(with(&format!("{{ tool_prefix: \"{long}\" }}")).is_err());
     }
 
     #[test]

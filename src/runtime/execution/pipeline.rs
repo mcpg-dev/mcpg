@@ -80,25 +80,18 @@ impl ExecutionDispatcher {
             // any server-to-client request, and additionally enforce per-mode
             // elicitation capabilities for form vs URL mode.
             let caps = &state.client_capabilities;
-            let gating_error: Option<String> = match &step {
-                crate::config::PipelineStepConfig::Elicitation(elicit)
-                    if !caps.supports_elicitation() =>
-                {
-                    Some(
-                        "client did not advertise elicitation capability; cannot emit elicitation/create"
-                            .to_owned(),
-                    )
-                }
+            let gating_error: Option<(String, Value)> = match &step {
                 crate::config::PipelineStepConfig::Elicitation(elicit)
                     if matches!(
                         elicit.mode,
                         crate::config::PipelineElicitationMode::Form
                     ) && !caps.supports_elicitation_form() =>
                 {
-                    Some(
+                    Some((
                         "client did not advertise form-mode elicitation; this pipeline step requires it"
                             .to_owned(),
-                    )
+                        serde_json::json!({ "elicitation": { "form": {} } }),
+                    ))
                 }
                 crate::config::PipelineStepConfig::Elicitation(elicit)
                     if matches!(
@@ -106,26 +99,48 @@ impl ExecutionDispatcher {
                         crate::config::PipelineElicitationMode::Url
                     ) && !caps.supports_elicitation_url() =>
                 {
-                    Some(
+                    Some((
                         "client did not advertise url-mode elicitation; configure the step with mode: form or upgrade the client"
                             .to_owned(),
-                    )
+                        serde_json::json!({ "elicitation": { "url": {} } }),
+                    ))
                 }
                 crate::config::PipelineStepConfig::Sampling(_) if !caps.supports_sampling() => {
-                    Some(
+                    Some((
                         "client did not advertise sampling capability; cannot emit sampling/createMessage"
                             .to_owned(),
-                    )
+                        serde_json::json!({ "sampling": {} }),
+                    ))
+                }
+                crate::config::PipelineStepConfig::Sampling(sampling)
+                    if (sampling.tools.is_some() || sampling.tool_choice.is_some())
+                        && !caps.supports_sampling_tools() =>
+                {
+                    Some((
+                        "step configured with sampling tools / toolChoice but client did not advertise sampling.tools"
+                            .to_owned(),
+                        serde_json::json!({ "sampling": { "tools": {} } }),
+                    ))
+                }
+                crate::config::PipelineStepConfig::Sampling(sampling)
+                    if sampling.include_context.is_some() && !caps.supports_sampling_context() =>
+                {
+                    Some((
+                        "step configured with includeContext but client did not advertise sampling.context"
+                            .to_owned(),
+                        serde_json::json!({ "sampling": { "context": {} } }),
+                    ))
                 }
                 crate::config::PipelineStepConfig::RootsList(_) if !caps.supports_roots() => {
-                    Some(
+                    Some((
                         "client did not advertise roots capability; cannot emit roots/list"
                             .to_owned(),
-                    )
+                        serde_json::json!({ "roots": {} }),
+                    ))
                 }
                 _ => None,
             };
-            if let Some(message) = gating_error {
+            if let Some((message, required_capabilities)) = gating_error {
                 // SEP-2322 capability-aware pruning. When the operator
                 // marked this suspending step `skip_if_unsupported`, a
                 // missing client capability skips the step (records an
@@ -158,11 +173,11 @@ impl ExecutionDispatcher {
                     state.current_step_index += 1;
                     continue;
                 }
-                return PipelineOutcome::Complete(ToolCallResult {
-                    content: vec![ToolContent::text(message)],
-                    structured_content: None,
-                    is_error: true,
-                    meta: None,
+                // MRTR (SEP-2322): a request that needs a client capability
+                // the client did not declare fails with `-32021`.
+                return PipelineOutcome::MissingCapability(MissingClientCapability {
+                    message,
+                    required_capabilities,
                 });
             }
 
@@ -193,24 +208,26 @@ impl ExecutionDispatcher {
                         .correlation_token
                         .clone()
                         .unwrap_or_else(|| mint_server_request_id(&request.context));
-                    // project the full elicitation surface onto the
-                    // outgoing params, including URL-mode fields. A
-                    // URL-mode `elicitationId` is the `server_request_id`,
-                    // the key the pending-request lookup resolves the
-                    // owning pipeline by on any replica.
-                    let (mode_string, elicitation_id, url) = match elicitation.mode {
-                        crate::config::PipelineElicitationMode::Form => {
-                            ("form".to_owned(), None, None)
-                        }
-                        crate::config::PipelineElicitationMode::Url => (
-                            "url".to_owned(),
-                            Some(server_request_id.clone()),
-                            elicitation.url.clone(),
+                    // The answer correlates through the `inputRequests` key
+                    // (the `server_request_id`) and the sealed
+                    // `requestState`, so the params carry only the spec
+                    // fields of the mode.
+                    let (mode_string, url, requested_schema) = match elicitation.mode {
+                        crate::config::PipelineElicitationMode::Form => (
+                            "form".to_owned(),
+                            None,
+                            elicitation.requested_schema.clone(),
                         ),
+                        crate::config::PipelineElicitationMode::Url => {
+                            ("url".to_owned(), elicitation.url.clone(), None)
+                        }
                     };
-                    // (SEP-414 draft): propagate trace context via _meta.
+                    // Propagate the trace context via `_meta`.
                     let meta_with_trace = inject_trace_into_meta(
-                        elicitation.meta.clone(),
+                        with_presentation_hint(
+                            elicitation.meta.clone(),
+                            elicitation.presentation_hint.as_deref(),
+                        ),
                         request.context.trace_context.as_ref(),
                     );
                     // (SEP-1330): reject schemas that would
@@ -237,11 +254,8 @@ impl ExecutionDispatcher {
                         params: serde_json::to_value(ElicitationCreateParams {
                             mode: mode_string.clone(),
                             message,
-                            requested_schema: elicitation.requested_schema.clone(),
-                            elicitation_id,
+                            requested_schema,
                             url,
-                            task: None,
-                            presentation_hint: elicitation.presentation_hint.clone(),
                             meta: meta_with_trace,
                         })
                         .expect("elicitation params serialized"),
@@ -299,37 +313,9 @@ impl ExecutionDispatcher {
                     return PipelineOutcome::Suspended(server_request);
                 }
                 crate::config::PipelineStepConfig::Sampling(sampling) => {
-                    // Project the full sampling surface and
-                    // enforce capability gating on every capability-scoped
-                    // field. Either `tools` or `tool_choice` requires the
-                    // client to advertise `sampling.tools`; silently
-                    // stripping them would hide a misconfiguration and
-                    // violate the MCP outbound-capability contract, so
-                    // this fails-closed instead.
-                    let uses_tools_surface =
-                        sampling.tools.is_some() || sampling.tool_choice.is_some();
-                    if uses_tools_surface && !caps.supports_sampling_tools() {
-                        return PipelineOutcome::Complete(ToolCallResult {
-                            content: vec![ToolContent::text(
-                                "step configured with sampling tools / toolChoice but client did not advertise sampling.tools"
-                                    .to_owned(),
-                            )],
-                            structured_content: None,
-                            is_error: true,
-                            meta: None,
-                        });
-                    }
-                    if sampling.include_context.is_some() && !caps.supports_sampling_context() {
-                        return PipelineOutcome::Complete(ToolCallResult {
-                            content: vec![ToolContent::text(
-                                "step configured with includeContext but client did not advertise sampling.context"
-                                    .to_owned(),
-                            )],
-                            structured_content: None,
-                            is_error: true,
-                            meta: None,
-                        });
-                    }
+                    // The capability gate above already refused `tools`,
+                    // `tool_choice` and `includeContext` the client cannot
+                    // take, so every field is projected as configured.
                     // SEP-2577: Sampling is deprecated.
                     crate::protocol::shared::deprecation::meter_deprecated_feature(
                         crate::protocol::shared::deprecation::FEATURE_SAMPLING,
@@ -361,15 +347,16 @@ impl ExecutionDispatcher {
                         .messages
                         .iter()
                         .map(|m| SamplingMessage {
-                            role: m.role.clone(),
+                            role: m.role,
                             content: SamplingMessageContent::Text {
                                 text: m.content.clone(),
                                 annotations: None,
-                            },
+                            }
+                            .into(),
                             meta: None,
                         })
                         .collect();
-                    // (SEP-414 draft): inject W3C trace context into
+                    // Inject the W3C trace context into
                     // `_meta` so the client can correlate sampling requests
                     // with the originating gateway span without requiring a
                     // transport-layer header round-trip.
@@ -397,7 +384,6 @@ impl ExecutionDispatcher {
                             metadata: sampling.metadata.clone(),
                             tools: sampling.tools.clone(),
                             tool_choice: sampling.tool_choice.clone(),
-                            task: None,
                             meta: meta_with_trace,
                         })
                         .expect("sampling params serialized"),
@@ -487,7 +473,7 @@ impl ExecutionDispatcher {
                         .correlation_token
                         .clone()
                         .unwrap_or_else(|| mint_server_request_id(&request.context));
-                    // (SEP-414): propagate trace context via _meta
+                    // Propagate the trace context via `_meta`
                     // on server-initiated roots/list so clients can
                     // correlate with the originating gateway span.
                     let params = match inject_trace_into_meta(
@@ -571,9 +557,25 @@ impl ExecutionDispatcher {
                                 requested_schema,
                                 ..
                             } => {
-                                if !caps.supports_elicitation() {
+                                // A gather input elicits through a form, so
+                                // a URL-only client cannot answer it.
+                                if !caps.supports_elicitation_form() {
                                     (None, 0)
                                 } else {
+                                    if let Err(reason) = validate_elicitation_requested_schema(
+                                        requested_schema.as_ref(),
+                                    ) {
+                                        metrics::counter!("mcpg_elicitation_schema_rejected_total")
+                                            .increment(1);
+                                        return PipelineOutcome::Complete(ToolCallResult {
+                                            content: vec![ToolContent::text(format!(
+                                                "elicitation/create rejected: {reason}"
+                                            ))],
+                                            structured_content: None,
+                                            is_error: true,
+                                            meta: None,
+                                        });
+                                    }
                                     let meta = inject_trace_into_meta(
                                         None,
                                         request.context.trace_context.as_ref(),
@@ -582,10 +584,7 @@ impl ExecutionDispatcher {
                                         mode: "form".to_owned(),
                                         message: message.clone(),
                                         requested_schema: requested_schema.clone(),
-                                        elicitation_id: None,
                                         url: None,
-                                        task: None,
-                                        presentation_hint: None,
                                         meta,
                                     })
                                     .expect("gather elicitation params serialized");
@@ -612,11 +611,12 @@ impl ExecutionDispatcher {
                                     let msgs: Vec<SamplingMessage> = messages
                                         .iter()
                                         .map(|m| SamplingMessage {
-                                            role: m.role.clone(),
+                                            role: m.role,
                                             content: SamplingMessageContent::Text {
                                                 text: m.content.clone(),
                                                 annotations: None,
-                                            },
+                                            }
+                                            .into(),
                                             meta: None,
                                         })
                                         .collect();
@@ -636,7 +636,6 @@ impl ExecutionDispatcher {
                                             metadata: None,
                                             tools: None,
                                             tool_choice: None,
-                                            task: None,
                                             meta,
                                         })
                                         .expect("gather sampling params serialized");
@@ -769,6 +768,7 @@ impl ExecutionDispatcher {
                         self.delivery_bus.as_ref(),
                         self.pipeline_store.as_ref(),
                         &state.session_id,
+                        request.context.request_id.as_str(),
                         &log_step.level,
                         log_step.logger.as_deref().or(Some(profile)),
                         &log_step.data,
@@ -784,6 +784,7 @@ impl ExecutionDispatcher {
                         self.delivery_bus.as_ref(),
                         self.pipeline_store.as_ref(),
                         &state.session_id,
+                        request.context.request_id.as_str(),
                         request.progress_token.as_ref(),
                         progress_step.progress,
                         progress_step.total,
@@ -1140,6 +1141,7 @@ impl ExecutionDispatcher {
                         self.delivery_bus.as_ref(),
                         self.pipeline_store.as_ref(),
                         request.context.session_id.as_deref().unwrap_or(""),
+                        request.context.request_id.as_str(),
                         &log_step.level,
                         log_step.logger.as_deref().or(Some(profile)),
                         &log_step.data,
@@ -1152,6 +1154,7 @@ impl ExecutionDispatcher {
                         self.delivery_bus.as_ref(),
                         self.pipeline_store.as_ref(),
                         request.context.session_id.as_deref().unwrap_or(""),
+                        request.context.request_id.as_str(),
                         request.progress_token.as_ref(),
                         progress_step.progress,
                         progress_step.total,
@@ -1577,11 +1580,14 @@ pub(super) fn log_step_suppressed(
 /// observability side-effect.
 ///
 /// `request_log_level` carries the per-request SEP-2575 emission gate
-/// ([`log_step_suppressed`]).
+/// ([`log_step_suppressed`]). The backlog copy is kept under `request_id`,
+/// the request whose response carries it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_log_notification(
     bus: Option<&std::sync::Arc<dyn super::delivery_bus::DeliveryBus>>,
     pipeline_store: Option<&std::sync::Arc<dyn super::pipeline_store::PipelineStore>>,
     session_id: &str,
+    request_id: &str,
     level: &str,
     logger: Option<&str>,
     data: &Value,
@@ -1614,7 +1620,7 @@ pub(super) fn publish_log_notification(
         jsonrpc_message: notification,
     };
     if let Some(store) = pipeline_store
-        && let Err(error) = store.store_pending_delivery(session_id, &message)
+        && let Err(error) = store.store_pending_delivery(session_id, request_id, &message)
     {
         tracing::warn!(
             session_id = %session_id,
@@ -1635,11 +1641,14 @@ pub(super) fn publish_log_notification(
 /// Publish a `notifications/progress` on a session's delivery bus.
 /// Used by the `progress` pipeline step. Silently no-ops when the
 /// inbound request didn't include a progress token (the client
-/// didn't ask for streaming progress).
+/// didn't ask for streaming progress). The backlog copy is kept under
+/// `request_id`, the request whose response carries it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn publish_progress_notification(
     bus: Option<&std::sync::Arc<dyn super::delivery_bus::DeliveryBus>>,
     pipeline_store: Option<&std::sync::Arc<dyn super::pipeline_store::PipelineStore>>,
     session_id: &str,
+    request_id: &str,
     progress_token: Option<&Value>,
     progress: f64,
     total: Option<f64>,
@@ -1672,7 +1681,7 @@ pub(super) fn publish_progress_notification(
         jsonrpc_message: notification,
     };
     if let Some(store) = pipeline_store
-        && let Err(error) = store.store_pending_delivery(session_id, &message)
+        && let Err(error) = store.store_pending_delivery(session_id, request_id, &message)
     {
         tracing::warn!(
             session_id = %session_id,
@@ -1727,9 +1736,8 @@ pub(super) async fn execute_sql_await_step(
 
     let mut headers = Vec::new();
     if let Some(tc) = request.context.trace_context.as_ref() {
-        headers.push(("traceparent".to_owned(), tc.child_traceparent()));
-        if let Some(ts) = tc.tracestate.as_deref() {
-            headers.push(("tracestate".to_owned(), ts.to_owned()));
+        for (name, value) in tc.propagation_headers() {
+            headers.push((name.to_owned(), value));
         }
     }
 

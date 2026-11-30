@@ -62,6 +62,27 @@ pub(crate) fn stamp_complete_result_type(
     response
 }
 
+/// Name the server in a success result's `_meta`
+/// (`io.modelcontextprotocol/serverInfo`), so a client identifies it
+/// without relying on an earlier response. A value the result already
+/// carries under that key wins.
+pub(crate) fn stamp_server_info(
+    mut response: ProtocolHttpResponse,
+    server_info: impl FnOnce() -> Value,
+) -> ProtocolHttpResponse {
+    use crate::protocol::v_2026_07_28::wire::meta::META_KEY_SERVER_INFO;
+    if let ProtocolResponse::JsonRpcSuccess(success) = &mut response.response
+        && let Some(obj) = success.result.as_object_mut()
+        && let Some(meta) = obj
+            .entry("_meta")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+    {
+        meta.entry(META_KEY_SERVER_INFO).or_insert_with(server_info);
+    }
+    response
+}
+
 /// Generic `-32603 InternalError` envelope used for unreachable /
 /// not-yet-implemented dispatch paths.
 pub(crate) use crate::protocol::shared::jsonrpc::handler_internal_error;

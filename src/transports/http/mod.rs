@@ -847,7 +847,21 @@ async fn mcp_handler(
     };
 
     let request_id = request_context.request_id.clone();
-    let outcome = dispatch(&runtime, &config, body, request_context, Some(&headers)).await;
+    // A client that closes the connection cancels its request. A tool call
+    // can block its task in a backend; on a task of its own it leaves this
+    // one free to see the client go and fire the token.
+    request_context.disconnected = crate::transports::request_deadline::request_cancellation();
+    let outcome = if body.get("method").and_then(Value::as_str) == Some("tools/call") {
+        let runtime = state.runtime.load_full();
+        let config = state.config.load_full();
+        let headers = headers.clone();
+        crate::transports::request_deadline::on_own_task(async move {
+            dispatch(&runtime, &config, body, request_context, Some(&headers)).await
+        })
+        .await
+    } else {
+        dispatch(&runtime, &config, body, request_context, Some(&headers)).await
+    };
     match outcome {
         DispatchOutcome::Rejected(rejection) => map_transport_rejection(rejection, &request_id),
         DispatchOutcome::Stream {
@@ -894,7 +908,10 @@ fn refused_credential_response(
     headers: &HeaderMap,
 ) -> Response {
     let host = request_host(headers, config.gateway.server.trust_proxy_ip);
-    with_resource_metadata_pointer(response, &resource_metadata_url(config, host.as_deref()))
+    match resource_metadata_url(config, host.as_deref()) {
+        Some(url) => with_resource_metadata_pointer(response, &url),
+        None => response,
+    }
 }
 
 /// `governance.access.require_authentication`: a caller below verified is
@@ -941,7 +958,7 @@ fn authentication_required_response(
     let response = with_www_authenticate_challenge(
         response,
         true,
-        &resource_metadata_url(config, host.as_deref()),
+        &resource_metadata_url(config, host.as_deref()).unwrap_or_default(),
         challenge_scope(config).as_deref(),
         aauth,
         caller,
@@ -1008,7 +1025,7 @@ fn finish_response(
     // request arrived on, so a host reaching a custom domain discovers a
     // `resource` equal to the URL it used.
     let host = request_host(headers, config.gateway.server.trust_proxy_ip);
-    let prm_url = resource_metadata_url(config, host.as_deref());
+    let prm_url = resource_metadata_url(config, host.as_deref()).unwrap_or_default();
     let scope = challenge_scope(config);
     let caller = Some(&request_context.identity);
     // The AAuth challenge context: the resource role plus the caller — an

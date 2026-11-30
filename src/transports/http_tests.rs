@@ -1856,7 +1856,7 @@ async fn a_cancellation_reaches_work_that_began_before_a_reload() {
     let before = state.runtime.load_full();
     before.start_cluster_listeners();
     let key = GatewayRuntime::request_cancellation_key(Some("sess-1"), "7");
-    let token = before.register_cancellation_token(&key, Some("sess-1"), None);
+    let token = before.register_cancellation_token(&key, Some("sess-1"), None, None);
 
     crate::app::reload_config_from_yaml(
         &state,
@@ -2022,7 +2022,7 @@ async fn mcp_origin_is_rejected_when_not_allowed() {
                 aauth_resource_metadata: None,
                 revalidate_mutated_tool_arguments: false,
                 access_log: true,
-                enforce_request_meta: false,
+                enforce_request_meta: true,
                 scrub_process_env_after_boot: false,
                 max_sessions_per_tenant: 0,
                 extra_resource_uri_schemes: Vec::new(),
@@ -2376,6 +2376,48 @@ async fn conformance_server_discover_returns_valid_jsonrpc_envelope() {
     assert!(body["result"]["serverInfo"].is_object());
     assert!(body["result"]["capabilities"].is_object());
     assert!(body["result"]["capabilities"]["tools"].is_object());
+    assert!(
+        body["result"]["capabilities"].get("logging").is_none(),
+        "no log step, no logging capability: {body}"
+    );
+}
+
+/// A gateway with a pipeline `log` step can send `notifications/message`,
+/// so it declares the `logging` capability.
+#[tokio::test]
+async fn discover_declares_logging_when_a_pipeline_logs() {
+    let binding = emitting_binding("pipeline.logging", false);
+    let state =
+        build_test_state_with_runtime_controls(false, RuntimeDebugConfig::default(), vec![]);
+    let mut config = (**state.config.load()).clone();
+    config.mcp.capabilities.tools.push(binding);
+    state.config.store(Arc::new(config));
+    crate::app::install_shared_services_in_process(&state);
+    let app = router(state, "/health", "/mcp");
+
+    let (_, response) = mcp_request(app, 1, "server/discover", None).await;
+
+    let body = response_json(response).await;
+    assert_eq!(
+        body["result"]["capabilities"]["logging"],
+        serde_json::json!({}),
+        "{body}"
+    );
+}
+
+/// Every result names the server in its `_meta`.
+#[tokio::test]
+async fn results_name_the_server_in_their_meta() {
+    let state = build_conformance_state_with_mock();
+    let app = router(state, "/health", "/mcp");
+
+    for (id, method) in [(1, "server/discover"), (2, "tools/list")] {
+        let (_, response) = mcp_request(app.clone(), id, method, None).await;
+        let body = extract_jsonrpc_response(response, id).await;
+        let server_info = &body["result"]["_meta"]["io.modelcontextprotocol/serverInfo"];
+        assert!(server_info["name"].is_string(), "{method}: {body}");
+        assert!(server_info["version"].is_string(), "{method}: {body}");
+    }
 }
 
 // -- Conformance: tools/list --
@@ -2992,7 +3034,7 @@ async fn conformance_missing_protocol_version_is_refused_with_the_served_version
     );
     let body = response_json(response).await;
     assert_eq!(body["id"], 80);
-    assert_eq!(body["error"]["code"], -32022);
+    assert_eq!(body["error"]["code"], -32020);
     assert_eq!(body["error"]["data"]["kind"], "missing_protocol_version");
     assert!(body["error"]["data"].get("requested").is_none(), "{body}");
     assert_eq!(
@@ -3599,6 +3641,30 @@ async fn diagnostics_unknown_resource_includes_debug_data_when_debug_on() {
         "expected diagnostic data for unknown resource"
     );
     assert!(data["hint"].as_str().unwrap().contains("resources/list"));
+    assert_eq!(data["uri"], "mcpg://nonexistent/thing");
+}
+
+/// A read of a resource that does not exist names its URI in `data.uri`,
+/// with debug mode off too.
+#[tokio::test]
+async fn an_unknown_resource_names_its_uri_in_the_error_data() {
+    let state = build_debug_state(false);
+    let app = router(state, "/health", "/mcp");
+
+    let (_, response) = mcp_request(
+        app,
+        231,
+        "resources/read",
+        Some(serde_json::json!({ "uri": "mcpg://nonexistent/thing" })),
+    )
+    .await;
+
+    let jsonrpc = extract_jsonrpc_response(response, 231).await;
+    assert_eq!(jsonrpc["error"]["code"], -32602);
+    assert_eq!(
+        jsonrpc["error"]["data"],
+        serde_json::json!({ "uri": "mcpg://nonexistent/thing" })
+    );
 }
 
 // -- Pipeline Integration Tests (T70) --
@@ -3985,13 +4051,12 @@ async fn pipeline_multiple_pipelines_route_independently() {
 // --- Transport integration end-to-end tests ---
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pipeline_elicitation_rejected_without_client_capability() {
+async fn pipeline_elicitation_without_client_capability_is_a_32021_error() {
     use crate::config::{PipelineBackendConfig, PipelineElicitationStepConfig, PipelineStepConfig};
 
     // Build the same elicitation pipeline but a client that did not
     // advertise `capabilities.elicitation`. MCPG must fail the call
-    // with a tool error rather than silently emitting
-    // `elicitation/create`.
+    // rather than emit `elicitation/create`.
     let pipeline_binding = BackendConfig {
         name: "pipeline.elicitation_no_caps".to_owned(),
         title: Some("No-Caps Elicitation".to_owned()),
@@ -4061,20 +4126,22 @@ async fn pipeline_elicitation_rejected_without_client_capability() {
     )
     .await;
 
-    assert_eq!(response.status(), StatusCode::OK);
+    // MRTR: a step that needs an undeclared client capability fails the
+    // request with `-32021` naming the capability, over HTTP 400.
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = response_json(response).await;
     assert_eq!(body["id"], 50);
-    let result = &body["result"];
-    assert_eq!(result["isError"], true, "body={body}");
-    let content_text = result["content"][0]["text"].as_str().unwrap_or("");
-    assert!(
-        content_text.contains("elicitation"),
-        "expected tool error about missing elicitation capability, got: {content_text}"
+    assert_eq!(body["error"]["code"], -32021, "body={body}");
+    assert_eq!(
+        body["error"]["data"],
+        serde_json::json!({ "requiredCapabilities": { "elicitation": { "form": {} } } }),
+        "body={body}"
     );
+    assert!(body.get("result").is_none(), "body={body}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pipeline_elicitation_url_mode_emits_url_and_id() {
+async fn pipeline_elicitation_url_mode_emits_only_spec_fields() {
     use crate::config::{
         PipelineBackendConfig, PipelineElicitationMode, PipelineElicitationStepConfig,
         PipelineStepConfig,
@@ -4160,20 +4227,18 @@ async fn pipeline_elicitation_url_mode_emits_url_and_id() {
         .iter()
         .find(|(_, request)| request["method"] == "elicitation/create")
         .expect("an elicitation/create input request");
-    assert_eq!(elicit["params"]["mode"], "url");
-    assert_eq!(elicit["params"]["url"], "https://example.test/profile");
-    // A URL-mode `elicitationId` is the pending server-request id, the key
-    // the client answers the input request under.
-    let elicitation_id = elicit["params"]["elicitationId"]
-        .as_str()
-        .expect("elicitation id");
-    assert!(
-        elicitation_id.starts_with("srv-req-"),
-        "elicitationId must be the server_request_id, got: {elicitation_id}"
-    );
-    assert_eq!(elicitation_id, input_key);
-    assert_eq!(elicit["params"]["presentationHint"], "newWindow");
-    assert_eq!(elicit["params"]["_meta"]["k"], "v");
+    // The pending server-request id is the key the client answers the
+    // input request under; the params carry only the URL-mode fields.
+    assert!(input_key.starts_with("srv-req-"), "{input_key}");
+    let params = elicit["params"].as_object().expect("params object");
+    let mut keys: Vec<&str> = params.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["_meta", "message", "mode", "url"], "{elicit}");
+    assert_eq!(params["mode"], "url");
+    assert_eq!(params["message"], "Please complete your profile");
+    assert_eq!(params["url"], "https://example.test/profile");
+    assert_eq!(params["_meta"]["k"], "v");
+    assert_eq!(params["_meta"]["dev.mcpg/presentationHint"], "newWindow");
 }
 
 /// The `requestState` and the one input-request key of the
@@ -4354,6 +4419,62 @@ async fn a_call_refused_by_the_input_schema_runs_the_post_dispatch_gates() {
             serde_json::json!({ "count": "three" })
         )],
         "the post gate ran once, with the refused call's tool and arguments"
+    );
+}
+
+/// A call refused with `-32021` for a missing client capability still runs
+/// the post-dispatch chain, so the audit trail records the refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_capability_refusal_runs_the_post_dispatch_gates() {
+    use crate::config::{PipelineBackendConfig, PipelineElicitationStepConfig, PipelineStepConfig};
+    let mut binding = test_command_binding("pipeline.needs_form");
+    binding.backend = BackendImpl::from_typed(
+        "pipeline",
+        PipelineBackendConfig {
+            pipeline_timeout_ms: 30000,
+            steps: vec![PipelineStepConfig::Elicitation(
+                PipelineElicitationStepConfig {
+                    id: "confirm".to_owned(),
+                    message: "Confirm?".to_owned(),
+                    mode: Default::default(),
+                    requested_schema: Some(serde_json::json!({
+                        "type": "object",
+                        "properties": { "ok": { "type": "boolean" } }
+                    })),
+                    url: None,
+                    presentation_hint: None,
+                    meta: None,
+                    timeout_ms: 30000,
+                    correlation_token: None,
+                    skip_if_unsupported: false,
+                },
+            )],
+        },
+    );
+    let (state, seen) = build_state_with_result_stamp_gate(vec![binding]);
+    let app = router(state, "/health", "/mcp");
+
+    let (_, response) = mcp_request(
+        app,
+        9,
+        "tools/call",
+        Some(serde_json::json!({
+            "name": "pipeline.needs_form",
+            "arguments": { "x": 1 },
+            "_meta": { "io.modelcontextprotocol/clientCapabilities": {} }
+        })),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response_json(response).await;
+    assert_eq!(body["error"]["code"], -32021, "{body}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(
+            "pipeline.needs_form".to_owned(),
+            serde_json::json!({ "x": 1 })
+        )],
+        "the post gate saw the refused call once"
     );
 }
 
@@ -4704,6 +4825,147 @@ async fn a_resume_answers_under_the_id_of_its_retry() {
     assert_eq!(replay["id"], 102, "{replay}");
 }
 
+/// Send the `tools/call` with the MRTR retry `params` as `subject`.
+async fn send_retry(app: &Router, subject: &str, id: u64, params: Value) -> Value {
+    let response = app
+        .clone()
+        .oneshot(mcp_post_with(
+            &[(SUBJECT_ID_HEADER, subject)],
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": params,
+            }),
+        ))
+        .await
+        .expect("retry response");
+    response_json(response).await
+}
+
+/// A `requestState` resumes only the request it was issued for: a retry
+/// that calls another tool is refused with `-32602`, and the blob stays
+/// unspent for the right retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_of_another_tool_cannot_resume_the_pipeline() {
+    let (app, request_state, key) = suspend_owned_pipeline(0).await;
+    let answer = serde_json::json!({ "action": "accept", "content": { "confirmed": true } });
+    let other = send_retry(
+        &app,
+        "conformance-user",
+        100,
+        mrtr_retry_params(
+            "pipeline.other",
+            serde_json::json!({}),
+            &request_state,
+            &key,
+            answer,
+        ),
+    )
+    .await;
+    assert_eq!(other["error"]["code"], -32602, "{other}");
+
+    let owner = resume_owned_pipeline(&app, "conformance-user", 101, &request_state, &key).await;
+    assert_owner_completed(&owner);
+}
+
+/// An accepted form answer whose `content` does not fit the requested
+/// schema is refused with `-32602`; the same `requestState` then resumes
+/// with a fitting answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_outside_the_requested_schema_is_refused() {
+    let (app, request_state, key) = suspend_owned_pipeline(0).await;
+    let bad = send_retry(
+        &app,
+        "conformance-user",
+        100,
+        mrtr_retry_params(
+            "pipeline.elicitation_owner",
+            serde_json::json!({}),
+            &request_state,
+            &key,
+            serde_json::json!({ "action": "accept", "content": { "confirmed": "yes" } }),
+        ),
+    )
+    .await;
+    assert_eq!(bad["error"]["code"], -32602, "{bad}");
+    assert!(
+        bad["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("requested schema"),
+        "{bad}"
+    );
+
+    let owner = resume_owned_pipeline(&app, "conformance-user", 101, &request_state, &key).await;
+    assert_owner_completed(&owner);
+}
+
+/// The steps after a resume run with the retry's client capabilities: a
+/// second elicitation after the retry declares none fails with `-32021`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resume_runs_with_the_capabilities_of_the_retry() {
+    use crate::config::{PipelineBackendConfig, PipelineElicitationStepConfig, PipelineStepConfig};
+    let ask = |id: &str| {
+        PipelineStepConfig::Elicitation(PipelineElicitationStepConfig {
+            id: id.to_owned(),
+            message: "Please confirm".to_owned(),
+            mode: Default::default(),
+            requested_schema: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "confirmed": { "type": "boolean" } }
+            })),
+            url: None,
+            presentation_hint: None,
+            meta: None,
+            timeout_ms: 30000,
+            correlation_token: None,
+            skip_if_unsupported: false,
+        })
+    };
+    let mut binding = elicitation_owner_binding();
+    binding.backend = BackendImpl::from_typed(
+        "pipeline",
+        PipelineBackendConfig {
+            pipeline_timeout_ms: 30000,
+            steps: vec![ask("first"), ask("second")],
+        },
+    );
+    let state = build_test_state_with_runtime_controls(
+        false,
+        RuntimeDebugConfig {
+            default_allow_private_backends: true,
+            ..RuntimeDebugConfig::default()
+        },
+        vec![binding],
+    );
+    install_request_state_codec(&state, 0);
+    let (app, response) = mcp_request(
+        router(state, "/health", "/mcp"),
+        99,
+        "tools/call",
+        Some(serde_json::json!({ "name": "pipeline.elicitation_owner", "arguments": {} })),
+    )
+    .await;
+    let (request_state, key) = input_required_parts(&response_json(response).await);
+
+    let mut params = mrtr_retry_params(
+        "pipeline.elicitation_owner",
+        serde_json::json!({}),
+        &request_state,
+        &key,
+        serde_json::json!({ "action": "accept", "content": { "confirmed": true } }),
+    );
+    params["_meta"] = serde_json::json!({ "io.modelcontextprotocol/clientCapabilities": {} });
+    let retry = send_retry(&app, "conformance-user", 100, params).await;
+    assert_eq!(retry["error"]["code"], -32021, "{retry}");
+    assert_eq!(
+        retry["error"]["data"]["requiredCapabilities"],
+        serde_json::json!({ "elicitation": { "form": {} } }),
+        "{retry}"
+    );
+}
+
 /// The `requestState` names the pipeline a resume drives. Two callers whose
 /// pipelines suspend under one configured correlation token each resume
 /// their own pipeline, whichever suspended last.
@@ -4783,7 +5045,7 @@ async fn pipeline_sampling_suspends_and_resumes_through_an_input_response() {
                     PipelineStepConfig::Sampling(PipelineSamplingStepConfig {
                         id: "summarize".to_owned(),
                         messages: vec![SamplingMessageConfig {
-                            role: "user".to_owned(),
+                            role: crate::protocol::SamplingRole::User,
                             content: "Summarize the prelude".to_owned(),
                         }],
                         max_tokens: 128,
@@ -4910,7 +5172,7 @@ async fn delivery_bus_subscription_receives_published_messages() {
     };
     runtime
         .pipeline_store()
-        .store_pending_delivery(&session_id, &msg)
+        .store_pending_delivery(&session_id, "req-1", &msg)
         .expect("store pending delivery");
 
     // Store another delivery
@@ -4924,11 +5186,11 @@ async fn delivery_bus_subscription_receives_published_messages() {
     };
     runtime
         .pipeline_store()
-        .store_pending_delivery(&session_id, &delivery_msg)
+        .store_pending_delivery(&session_id, "req-1", &delivery_msg)
         .expect("store delivery");
 
     // Verify take_pending_deliveries drains all pending messages
-    let pending = runtime.take_pending_deliveries(&session_id);
+    let pending = runtime.take_pending_deliveries(&session_id, "req-1");
     assert_eq!(pending.len(), 2);
     assert_eq!(
         pending[0].kind,
@@ -4940,7 +5202,7 @@ async fn delivery_bus_subscription_receives_published_messages() {
     );
 
     // After draining, no more pending
-    let empty = runtime.take_pending_deliveries(&session_id);
+    let empty = runtime.take_pending_deliveries(&session_id, "req-1");
     assert!(empty.is_empty(), "pending deliveries should be drained");
 }
 
@@ -6313,18 +6575,70 @@ fn resource_metadata_url_follows_the_request_host() {
         ..AppConfig::default()
     };
     assert_eq!(
-        resource_metadata_url(&config, Some("mcp.acme.example")),
-        "https://mcp.acme.example/.well-known/oauth-protected-resource/mcp"
+        resource_metadata_url(&config, Some("mcp.acme.example")).as_deref(),
+        Some("https://mcp.acme.example/.well-known/oauth-protected-resource/mcp")
     );
-    assert_eq!(resource_metadata_url(&config, None), TEST_PRM_URL);
     assert_eq!(
-        resource_metadata_url(&config, Some("unlisted.example")),
-        TEST_PRM_URL
+        resource_metadata_url(&config, None).as_deref(),
+        Some(TEST_PRM_URL)
     );
+    assert_eq!(
+        resource_metadata_url(&config, Some("unlisted.example")).as_deref(),
+        Some(TEST_PRM_URL)
+    );
+    // No resource metadata is served, so there is nothing to point at.
     assert_eq!(
         resource_metadata_url(&AppConfig::default(), Some("mcp.acme.example")),
-        response::RELATIVE_PRM_PATH
+        None
     );
+}
+
+/// A gateway without resource metadata names no `resource_metadata` in its
+/// challenge, in either scheme.
+#[test]
+fn a_challenge_without_resource_metadata_names_no_pointer() {
+    let response = with_www_authenticate_challenge(
+        axum::http::StatusCode::UNAUTHORIZED.into_response(),
+        true,
+        "",
+        Some("mcp:tools"),
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+        "Bearer scope=\"mcp:tools\""
+    );
+    let bare = with_www_authenticate_challenge(
+        axum::http::StatusCode::UNAUTHORIZED.into_response(),
+        true,
+        "",
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        bare.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+        "Bearer"
+    );
+}
+
+/// `offline_access` asks for a refresh token, which is no requirement of
+/// the resource, so the challenge never names it.
+#[test]
+fn the_challenge_scope_leaves_out_offline_access() {
+    let mut config = AppConfig::default();
+    config.governance.access = ema_access(false);
+    config
+        .governance
+        .access
+        .resource_metadata
+        .as_mut()
+        .expect("resource_metadata")
+        .scopes_supported = vec!["mcp:tools".to_owned(), "offline_access".to_owned()];
+    assert_eq!(challenge_scope(&config).as_deref(), Some("mcp:tools"));
 }
 
 #[test]
@@ -8755,7 +9069,7 @@ async fn a_handshake_that_names_no_version_is_refused_with_the_served_version() 
     );
     let body = response_json(response).await;
     assert_eq!(body["id"], 1);
-    assert_eq!(body["error"]["code"], -32022);
+    assert_eq!(body["error"]["code"], -32020);
     assert_eq!(body["error"]["data"]["kind"], "missing_protocol_version");
     assert_eq!(
         body["error"]["data"]["supported"],
@@ -8763,8 +9077,9 @@ async fn a_handshake_that_names_no_version_is_refused_with_the_served_version() 
     );
 }
 
-/// A version the gateway does not serve, in the header or in the request
-/// `_meta`, is refused with the requested and the served version.
+/// A version the gateway does not serve is refused with the requested and
+/// the served version; a request that names it only in `_meta` lacks the
+/// required header.
 #[tokio::test]
 async fn an_unsupported_version_is_refused_with_the_served_version() {
     let app = router(build_test_state(), "/health", "/mcp");
@@ -8796,22 +9111,81 @@ async fn an_unsupported_version_is_refused_with_the_served_version() {
                 .to_string(),
             ))
             .unwrap();
-        for request in [in_header, in_meta] {
-            let response = app.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{version}");
-            let body = response_json(response).await;
-            assert_eq!(body["error"]["code"], -32022, "{version}");
-            assert_eq!(
-                body["error"]["data"]["kind"],
-                "unsupported_protocol_version"
-            );
-            assert_eq!(body["error"]["data"]["requested"], version);
-            assert_eq!(
-                body["error"]["data"]["supported"],
-                serde_json::json!([crate::protocol::SUPPORTED_PROTOCOL_VERSION])
-            );
-        }
+        let response = app.clone().oneshot(in_header).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{version}");
+        let body = response_json(response).await;
+        assert_eq!(body["error"]["code"], -32022, "{version}");
+        assert_eq!(
+            body["error"]["data"]["kind"],
+            "unsupported_protocol_version"
+        );
+        assert_eq!(body["error"]["data"]["requested"], version);
+        assert_eq!(
+            body["error"]["data"]["supported"],
+            serde_json::json!([crate::protocol::SUPPORTED_PROTOCOL_VERSION])
+        );
+
+        let response = app.clone().oneshot(in_meta).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{version}");
+        let body = response_json(response).await;
+        assert_eq!(body["error"]["code"], -32020, "{version}");
+        assert_eq!(body["error"]["data"]["kind"], "missing_protocol_version");
     }
+}
+
+/// Every request carries the required `_meta` fields: a request without
+/// `clientCapabilities` is invalid params on HTTP 400, and `clientInfo` is
+/// optional.
+#[tokio::test]
+async fn a_request_without_the_required_meta_is_refused_with_400() {
+    use crate::protocol::v_2026_07_28::wire::meta::{
+        META_KEY_CLIENT_CAPABILITIES, META_KEY_PROTOCOL_VERSION,
+    };
+    let app = router(build_test_state(), "/health", "/mcp");
+    let post = |meta: Value| {
+        Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, MCP_ACCEPT_HEADER)
+            .header(
+                PROTOCOL_VERSION_HEADER,
+                crate::protocol::SUPPORTED_PROTOCOL_VERSION,
+            )
+            .header("mcp-method", "tools/list")
+            .body(Body::from(
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/list",
+                    "params": { "_meta": meta }
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+
+    let refused = app
+        .clone()
+        .oneshot(post(serde_json::json!({
+            META_KEY_PROTOCOL_VERSION: crate::protocol::SUPPORTED_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientInfo": { "name": "c", "version": "1" }
+        })))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let body = response_json(refused).await;
+    assert_eq!(body["error"]["code"], -32602, "{body}");
+    assert_eq!(body["id"], 3, "{body}");
+
+    let served = app
+        .oneshot(post(serde_json::json!({
+            META_KEY_PROTOCOL_VERSION: crate::protocol::SUPPORTED_PROTOCOL_VERSION,
+            META_KEY_CLIENT_CAPABILITIES: {}
+        })))
+        .await
+        .unwrap();
+    assert_eq!(served.status(), StatusCode::OK);
+    let body = response_json(served).await;
+    assert!(body["result"].is_object(), "{body}");
 }
 
 /// A test app whose `mcp.server_info` and `mcp.instructions` are set.
@@ -9092,6 +9466,78 @@ async fn a_tool_call_whose_client_leaves_still_completes_its_idempotency_record(
     assert!(replayed, "the retry replays the finished call: {last}");
 }
 
+/// The pipeline binding `slow.pipeline`: one mock step that answers after
+/// `delay_ms`, run on the blocking dispatch path.
+fn slow_pipeline_binding(delay_ms: u64) -> BackendConfig {
+    use crate::config::{MockBackendConfig, PipelineBackendConfig, PipelineStepConfig};
+    let mut binding = emitting_binding("slow.pipeline", false);
+    binding.backend = BackendImpl::from_typed(
+        "pipeline",
+        PipelineBackendConfig {
+            pipeline_timeout_ms: 30_000,
+            steps: vec![PipelineStepConfig::backend_from_typed(
+                "wait".to_owned(),
+                "mock",
+                MockBackendConfig {
+                    response: serde_json::json!({"status": "slow"}),
+                    delay_ms,
+                    error: false,
+                    error_message: None,
+                    passthrough: false,
+                },
+                None,
+            )],
+        },
+    );
+    binding
+}
+
+/// A client that goes away mid-call cancels the call: the request's
+/// cancellation token fires while the backend still runs, on the awaited
+/// plugin path and on the blocking pipeline path alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tool_call_whose_client_leaves_fires_its_cancellation_token() {
+    for (tool, binding) in [
+        ("slow.mock", slow_mock_binding(1_500)),
+        ("slow.pipeline", slow_pipeline_binding(1_500)),
+    ] {
+        let state = build_test_state_with_runtime_controls(
+            true,
+            RuntimeDebugConfig {
+                enabled: true,
+                default_allow_private_backends: true,
+                ..RuntimeDebugConfig::default()
+            },
+            vec![binding],
+        );
+        let runtime = state.runtime.load_full();
+        let app = router(state, "/health", "/mcp");
+        let call = tokio::spawn(app.oneshot(mcp_post_with(
+            &[(SUBJECT_ID_HEADER, "user-1")],
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": {} }
+            }),
+        )));
+
+        let mut token = None;
+        let registered = eventually(async || {
+            token = runtime.registered_cancellation_tokens().into_iter().next();
+            token.is_some()
+        })
+        .await;
+        assert!(registered, "{tool}: the call registers its token");
+        let token = token.expect("registered");
+        assert!(!token.is_cancelled(), "{tool}: the call is still running");
+
+        call.abort();
+        let fired = eventually(async || token.is_cancelled()).await;
+        assert!(fired, "{tool}: the client leaving cancels the call");
+    }
+}
+
 /// An anonymous tool call whose client leaves while the plugin runs still
 /// clears the progress state its progress token added.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9264,7 +9710,10 @@ async fn a_stdio_listen_ends_when_its_request_is_cancelled() {
             "jsonrpc": "2.0",
             "id": id,
             "method": "subscriptions/listen",
-            "params": { "subscriptions": [{ "type": "tools/listChanged" }] }
+            "params": {
+                "subscriptions": [{ "type": "tools/listChanged" }],
+                "_meta": request_meta()
+            }
         })
     };
     let open_streams = |state: &AppState| {
@@ -9537,6 +9986,17 @@ async fn tools_call_suspension_emits_input_required_result() {
 /// `notifications/progress` only when the client supplied a progress
 /// token) and a terminating mock step so the call completes.
 fn emitting_binding(name: &str, with_progress: bool) -> BackendConfig {
+    emitting_binding_logging(name, with_progress, "starting work", 0)
+}
+
+/// [`emitting_binding`] with the logged `data` and the delay of the
+/// terminating mock step chosen by the caller.
+fn emitting_binding_logging(
+    name: &str,
+    with_progress: bool,
+    data: &str,
+    delay_ms: u64,
+) -> BackendConfig {
     use crate::config::{
         MockBackendConfig, PipelineBackendConfig, PipelineLogStepConfig,
         PipelineProgressStepConfig, PipelineStepConfig,
@@ -9545,7 +10005,7 @@ fn emitting_binding(name: &str, with_progress: bool) -> BackendConfig {
         id: "log_start".to_owned(),
         level: "info".to_owned(),
         logger: Some("emitter".to_owned()),
-        data: serde_json::json!("starting work"),
+        data: serde_json::json!(data),
     })];
     if with_progress {
         steps.push(PipelineStepConfig::Progress(PipelineProgressStepConfig {
@@ -9560,7 +10020,7 @@ fn emitting_binding(name: &str, with_progress: bool) -> BackendConfig {
         "mock",
         MockBackendConfig {
             response: serde_json::json!({"done": true}),
-            delay_ms: 0,
+            delay_ms,
             error: false,
             error_message: None,
             passthrough: false,
@@ -9689,6 +10149,75 @@ async fn tools_call_emitting_tool_streams_notifications_then_result() {
     assert_eq!(terminal["jsonrpc"], "2.0");
     assert_eq!(terminal["id"], 711);
     assert_eq!(terminal["result"]["resultType"], "complete");
+}
+
+/// Two concurrent `tools/call`s of one principal run in one session; each
+/// response carries only the notifications its own call emitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_calls_in_one_session_get_only_their_own_notifications() {
+    let state = build_test_state_with_runtime_controls(
+        false,
+        RuntimeDebugConfig {
+            default_allow_private_backends: true,
+            ..RuntimeDebugConfig::default()
+        },
+        vec![
+            emitting_binding_logging("pipeline.slow", true, "from slow", 400),
+            emitting_binding_logging("pipeline.fast", true, "from fast", 50),
+        ],
+    );
+    let app = router(state, "/health", "/mcp");
+    let call = |id: u64, name: &'static str, token: &'static str| {
+        app.clone().oneshot(mcp_post_with(
+            &[(SUBJECT_ID_HEADER, "user-1")],
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": name,
+                    "arguments": {},
+                    "_meta": {
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                        "io.modelcontextprotocol/logLevel": "debug",
+                        "io.modelcontextprotocol/progressToken": token
+                    }
+                }
+            }),
+        ))
+    };
+    let slow = tokio::spawn(call(801, "pipeline.slow", "tok-slow"));
+    let fast = tokio::spawn(call(802, "pipeline.fast", "tok-fast"));
+    let frames = |bytes: &[u8]| -> Vec<Value> {
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .filter(|l| l.starts_with("data:"))
+            .filter_map(|l| serde_json::from_str(l.trim_start_matches("data:").trim()).ok())
+            .collect()
+    };
+    for (handle, own_data, own_token, id) in [
+        (fast, "from fast", "tok-fast", 802),
+        (slow, "from slow", "tok-slow", 801),
+    ] {
+        let response = handle.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
+        let frames = frames(&bytes);
+        let logs: Vec<&Value> = frames
+            .iter()
+            .filter(|f| f["method"] == "notifications/message")
+            .map(|f| &f["params"]["data"])
+            .collect();
+        assert_eq!(logs, vec![&serde_json::json!(own_data)], "{frames:?}");
+        let tokens: Vec<&Value> = frames
+            .iter()
+            .filter(|f| f["method"] == "notifications/progress")
+            .map(|f| &f["params"]["progressToken"])
+            .collect();
+        assert_eq!(tokens, vec![&serde_json::json!(own_token)], "{frames:?}");
+        assert_eq!(frames.last().unwrap()["id"], id);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10258,7 +10787,9 @@ async fn mrtr_resumption_propagates_client_error_to_step_result() {
                         id: "ask".to_owned(),
                         message: "Confirm?".to_owned(),
                         mode: Default::default(),
-                        requested_schema: Some(serde_json::json!({})),
+                        requested_schema: Some(
+                            serde_json::json!({ "type": "object", "properties": {} }),
+                        ),
                         url: None,
                         presentation_hint: None,
                         meta: None,
@@ -11081,6 +11612,288 @@ async fn input_required_task_surfaces_input_requests_and_resumes() {
         after["result"]["status"], "input_required",
         "resume advanced the task: {after}"
     );
+}
+
+/// Send one tasks-extension request as `user-1` and return its body.
+async fn tasks_request(app: &Router, id: u64, method: &str, mut params: Value) -> Value {
+    params["_meta"] = tasks_meta_with_extension();
+    let response = app
+        .clone()
+        .oneshot(mcp_post_with(
+            &[(SUBJECT_ID_HEADER, "user-1")],
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }),
+        ))
+        .await
+        .unwrap();
+    serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_tool_returning_is_error_completes_with_the_tool_result() {
+    // A tool result with `isError: true` is a successful JSON-RPC
+    // response: the task is `completed` with that result, never `failed`.
+    let failing = BackendConfig {
+        name: "async.failing".to_owned(),
+        title: None,
+        description: "task-capable mock that returns a tool error".to_owned(),
+        input_schema: Some(serde_json::json!({ "type": "object" })),
+        backend: BackendImpl::from_typed(
+            "mock",
+            crate::config::MockBackendConfig {
+                response: serde_json::json!(null),
+                delay_ms: 0,
+                error: true,
+                error_message: Some("upstream service unavailable".to_owned()),
+                passthrough: false,
+            },
+        ),
+        governance: BackendGovernanceConfig::default(),
+        retry: None,
+        content_storage: None,
+        cache: None,
+        quotas: None,
+        prompt_arguments: None,
+        uri: None,
+        mime_type: None,
+        watch: None,
+        uri_template: None,
+        variable_completions: None,
+        annotations: None,
+        output_schema: None,
+        task_support: Some("required".to_owned()),
+        icons: None,
+        descriptor_meta: None,
+        resource_size: None,
+        resource_annotations: None,
+        mcp_app_url: None,
+    };
+    let app = router(
+        build_task_materialization_app_state(vec![failing], |_| {}),
+        "/health",
+        "/mcp",
+    );
+
+    let body = tasks_tools_call(&app, 730, "async.failing", true).await;
+    assert_eq!(body["result"]["resultType"], "task", "got {body}");
+    let task_id = body["result"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+
+    let done = poll_task_get(&app, 731, &task_id, |b| b["result"]["status"] != "working").await;
+    assert_eq!(done["result"]["status"], "completed", "got {done}");
+    assert_eq!(done["result"]["result"]["isError"], true, "got {done}");
+    assert!(done["result"].get("error").is_none(), "got {done}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tasks_update_with_empty_input_responses_is_invalid_params() {
+    // Malformed answers are refused with -32602 and leave the task
+    // awaiting input.
+    let app = router(build_task_materialization_state(), "/health", "/mcp");
+
+    let body = tasks_tools_call(&app, 740, "async.elicit", true).await;
+    let task_id = body["result"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+    poll_task_get(&app, 741, &task_id, |b| {
+        b["result"]["status"] == "input_required"
+    })
+    .await;
+
+    let update = tasks_request(
+        &app,
+        742,
+        "tasks/update",
+        serde_json::json!({ "taskId": task_id, "inputResponses": {} }),
+    )
+    .await;
+    assert_eq!(update["error"]["code"], -32602, "got {update}");
+
+    let after = tasks_request(
+        &app,
+        743,
+        "tasks/get",
+        serde_json::json!({ "taskId": task_id }),
+    )
+    .await;
+    assert_eq!(after["result"]["status"], "input_required", "got {after}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tasks_cancel_of_a_finished_task_acks_and_keeps_its_status() {
+    // `tasks/cancel` is acknowledged with an empty result even when the
+    // task already finished; the task keeps its terminal status.
+    let app = router(build_task_materialization_state(), "/health", "/mcp");
+
+    let body = tasks_tools_call(&app, 750, "async.mock", true).await;
+    let task_id = body["result"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+    poll_task_get(&app, 751, &task_id, |b| {
+        b["result"]["status"] == "completed"
+    })
+    .await;
+
+    let cancel = tasks_request(
+        &app,
+        752,
+        "tasks/cancel",
+        serde_json::json!({ "taskId": task_id }),
+    )
+    .await;
+    assert!(cancel.get("error").is_none(), "got {cancel}");
+    assert_eq!(cancel["result"]["resultType"], "complete", "got {cancel}");
+
+    let after = tasks_request(
+        &app,
+        753,
+        "tasks/get",
+        serde_json::json!({ "taskId": task_id }),
+    )
+    .await;
+    assert_eq!(after["result"]["status"], "completed", "got {after}");
+}
+
+/// Send `method` as `user-1`, declaring the MCP Apps extension when
+/// `apps_host` is set.
+async fn apps_request(
+    app: &Router,
+    id: u64,
+    method: &str,
+    mut params: Value,
+    apps_host: bool,
+) -> Value {
+    let mut caps = serde_json::json!({});
+    if apps_host {
+        caps["extensions"] = serde_json::json!({
+            "io.modelcontextprotocol/ui": { "mimeTypes": ["text/html;profile=mcp-app"] }
+        });
+    }
+    params["_meta"] = serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "t", "version": "0" },
+        "io.modelcontextprotocol/clientCapabilities": caps,
+    });
+    let response = app
+        .clone()
+        .oneshot(mcp_post_with(
+            &[(SUBJECT_ID_HEADER, "user-1")],
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params,
+            }),
+        ))
+        .await
+        .unwrap();
+    serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_only_tools_reach_only_mcp_apps_hosts() {
+    // A tool whose `_meta.ui.visibility` has no "model" is neither listed
+    // nor callable for a client that did not declare the Apps extension.
+    let binding = |name: &str, visibility: Value| BackendConfig {
+        name: name.to_owned(),
+        title: None,
+        description: "ui tool".to_owned(),
+        input_schema: Some(serde_json::json!({ "type": "object" })),
+        backend: BackendImpl::from_typed(
+            "mock",
+            crate::config::MockBackendConfig {
+                response: serde_json::json!({ "ok": true }),
+                delay_ms: 0,
+                error: false,
+                error_message: None,
+                passthrough: false,
+            },
+        ),
+        governance: BackendGovernanceConfig::default(),
+        retry: None,
+        content_storage: None,
+        cache: None,
+        quotas: None,
+        prompt_arguments: None,
+        uri: None,
+        mime_type: None,
+        watch: None,
+        uri_template: None,
+        variable_completions: None,
+        annotations: None,
+        output_schema: None,
+        task_support: None,
+        icons: None,
+        descriptor_meta: Some(serde_json::json!({
+            "ui": { "resourceUri": "ui://test/widget", "visibility": visibility }
+        })),
+        resource_size: None,
+        resource_annotations: None,
+        mcp_app_url: None,
+    };
+    let app = router(
+        build_task_materialization_app_state(
+            vec![
+                binding("ui.app_only", serde_json::json!(["app"])),
+                binding("ui.shared", serde_json::json!(["model", "app"])),
+            ],
+            |_| {},
+        ),
+        "/health",
+        "/mcp",
+    );
+    let names = |body: &Value| -> Vec<String> {
+        body["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .filter_map(|t| t["name"].as_str().map(str::to_owned))
+            .collect()
+    };
+
+    let plain = apps_request(&app, 760, "tools/list", serde_json::json!({}), false).await;
+    assert!(
+        names(&plain).contains(&"ui.shared".to_owned()),
+        "got {plain}"
+    );
+    assert!(
+        !names(&plain).contains(&"ui.app_only".to_owned()),
+        "got {plain}"
+    );
+
+    let host = apps_request(&app, 761, "tools/list", serde_json::json!({}), true).await;
+    assert!(
+        names(&host).contains(&"ui.app_only".to_owned()),
+        "got {host}"
+    );
+
+    let refused = apps_request(
+        &app,
+        762,
+        "tools/call",
+        serde_json::json!({ "name": "ui.app_only", "arguments": {} }),
+        false,
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], -32602, "got {refused}");
+
+    let allowed = apps_request(
+        &app,
+        763,
+        "tools/call",
+        serde_json::json!({ "name": "ui.app_only", "arguments": {} }),
+        true,
+    )
+    .await;
+    assert!(allowed.get("error").is_none(), "got {allowed}");
 }
 
 #[tokio::test]
@@ -12416,10 +13229,15 @@ async fn events_are_discoverable_and_served_over_http() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{unsubscribed}");
-    assert_eq!(
-        unsubscribed["result"],
-        serde_json::json!({ "resultType": "complete" })
-    );
+    assert_eq!(unsubscribed["result"]["resultType"], "complete");
+    let mut fields = unsubscribed["result"]
+        .as_object()
+        .expect("a result object")
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    fields.sort();
+    assert_eq!(fields, ["_meta", "resultType"], "{unsubscribed}");
 }
 
 /// 2026-07-28 asks only that an id differ from the client's requests still

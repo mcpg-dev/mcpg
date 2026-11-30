@@ -16,12 +16,17 @@ impl GatewayRuntime {
         request_context: &RequestContext,
         cursor: Option<&str>,
     ) -> (Vec<crate::backends::ToolDescriptor>, Option<String>) {
-        // Each tool is gated as `tools/call` would route it.
+        // Each tool is gated as `tools/call` would route it. An app-only
+        // tool reaches MCP Apps hosts only.
+        let apps_host = super::apps::client_declared_apps_extension(request_context);
         let visible_tools: Vec<_> = self
             .capability_registry
             .tools_with_source()
             .into_iter()
             .filter(|(tool, _)| !self.is_admission_tool(&tool.name))
+            .filter(|(tool, _)| {
+                apps_host || !crate::protocol::shared::apps::tool_is_app_only(tool.meta.as_ref())
+            })
             .filter(|(tool, federation)| {
                 self.surface_is_visible(
                     request_context,

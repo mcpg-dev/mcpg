@@ -9,6 +9,10 @@ use crate::protocol::{
 };
 use serde_json::Value;
 
+/// The resource-not-found code of revisions before SEP-2164, which an
+/// upstream may still answer with.
+const LEGACY_RESOURCE_NOT_FOUND_CODE: i64 = -32002;
+
 impl GatewayRuntime {
     /// `prompts/get`: the surface gate, then the prompt's backend. A binding
     /// whose pipeline suspends answers with an MRTR `InputRequiredResult`.
@@ -169,15 +173,11 @@ impl GatewayRuntime {
                 &params.uri,
             );
             let _ = self.plugin_registry.emit_audit_event(&event).await;
-            return protocol_http_error(
-                200,
-                Some(request_id),
-                -32602,
-                format!("unknown resource: {}", params.uri),
-                self.debug_error_data(
-                    request_context,
-                    "Use resources/list to discover available resource URIs.",
-                ),
+            return self.resource_not_found(
+                request_id,
+                request_context,
+                &params.uri,
+                "Use resources/list to discover available resource URIs.",
             );
         };
         let surface_label = match &route {
@@ -206,6 +206,14 @@ impl GatewayRuntime {
         }
         let mut result = match self.resource_read_result(route, &params, request_context) {
             Ok(result) => result,
+            Err(invocation::SurfaceDecodeError::ResourceNotFound { uri }) => {
+                return self.resource_not_found(
+                    request_id,
+                    request_context,
+                    &uri,
+                    "The federation's upstream server does not have this resource.",
+                );
+            }
             Err(decode_err) => {
                 return protocol_http_error(
                     200,
@@ -534,7 +542,20 @@ impl GatewayRuntime {
                     ))
                 });
                 match outcome {
-                    Ok(value) => Ok(federated_resource_read_result(value)),
+                    Ok(value) => federated_resource_read_result(value),
+                    // SEP-2164: an upstream says "not found" with -32602, or
+                    // with -32002 under earlier revisions.
+                    Err(e)
+                        if matches!(
+                            e.jsonrpc_code(),
+                            Some(code) if code == i64::from(crate::protocol::INVALID_PARAMS_CODE)
+                                || code == LEGACY_RESOURCE_NOT_FOUND_CODE
+                        ) =>
+                    {
+                        Err(invocation::SurfaceDecodeError::ResourceNotFound {
+                            uri: params.uri.clone(),
+                        })
+                    }
                     Err(crate::runtime::federation::upstream::UpstreamError::NotLinked {
                         message,
                     }) => Err(invocation::SurfaceDecodeError::BackendError {
@@ -565,6 +586,30 @@ impl GatewayRuntime {
         }
     }
 
+    /// The `-32602` answer to a `resources/read` of a resource that does
+    /// not exist: `data.uri` names the URI the request asked for, beside
+    /// the debug diagnostics when debug mode is on.
+    fn resource_not_found(
+        &self,
+        request_id: Value,
+        request_context: &RequestContext,
+        uri: &str,
+        hint: &str,
+    ) -> ProtocolHttpResponse {
+        let mut data = serde_json::Map::new();
+        data.insert("uri".to_owned(), Value::String(uri.to_owned()));
+        if let Some(Value::Object(debug)) = self.debug_error_data(request_context, hint) {
+            data.extend(debug);
+        }
+        protocol_http_error(
+            200,
+            Some(request_id),
+            -32602,
+            format!("unknown resource: {uri}"),
+            Some(Value::Object(data)),
+        )
+    }
+
     /// Serve a `resources/read` against an `mcpg-resource://<id>` URI
     /// from the gateway-managed content store.
     ///
@@ -587,15 +632,11 @@ impl GatewayRuntime {
         request_context: &RequestContext,
     ) -> ProtocolHttpResponse {
         let Some(registry) = self.content_stores.as_ref() else {
-            return protocol_http_error(
-                200,
-                Some(request_id),
-                -32602,
-                format!("unknown resource: {full_uri}"),
-                self.debug_error_data(
-                    request_context,
-                    "Gateway is configured with no `storage.providers:` block; mcpg-resource:// URIs are not served.",
-                ),
+            return self.resource_not_found(
+                request_id,
+                request_context,
+                full_uri,
+                "Gateway is configured with no `storage.providers:` block; mcpg-resource:// URIs are not served.",
             );
         };
 
@@ -610,16 +651,12 @@ impl GatewayRuntime {
             resolved_id
         };
         let Some(store) = registry.by_id(&storage_id) else {
-            return protocol_http_error(
-                200,
-                Some(request_id),
-                -32602,
-                format!("unknown resource: {full_uri}"),
-                self.debug_error_data(
-                    request_context,
-                    &format!(
-                        "Storage provider '{storage_id}' is not configured. Add it to the top-level `storage.providers:` block."
-                    ),
+            return self.resource_not_found(
+                request_id,
+                request_context,
+                full_uri,
+                &format!(
+                    "Storage provider '{storage_id}' is not configured. Add it to the top-level `storage.providers:` block."
                 ),
             );
         };
@@ -638,15 +675,11 @@ impl GatewayRuntime {
             }
         };
         let Some(content) = lookup else {
-            return protocol_http_error(
-                200,
-                Some(request_id),
-                -32602,
-                format!("unknown resource: {full_uri}"),
-                self.debug_error_data(
-                    request_context,
-                    "Resource not found, expired, or evicted from the content store.",
-                ),
+            return self.resource_not_found(
+                request_id,
+                request_context,
+                full_uri,
+                "Resource not found, expired, or evicted from the content store.",
             );
         };
 
@@ -663,15 +696,11 @@ impl GatewayRuntime {
                 "reason" => "cross_session",
             )
             .increment(1);
-            return protocol_http_error(
-                200,
-                Some(request_id),
-                -32602,
-                format!("unknown resource: {full_uri}"),
-                self.debug_error_data(
-                    request_context,
-                    "Session-scoped resources cannot be read from a different session.",
-                ),
+            return self.resource_not_found(
+                request_id,
+                request_context,
+                full_uri,
+                "Session-scoped resources cannot be read from a different session.",
             );
         }
 

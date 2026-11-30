@@ -1,7 +1,7 @@
 //! A federated `tools/call` honours its request's cancellation: the gateway
-//! stops waiting on the upstream, sends the upstream `notifications/cancelled`
-//! with the upstream request id, and answers the client with the cancelled
-//! result a local backend gives.
+//! stops waiting on the upstream, closes the upstream request's response
+//! stream (the Streamable HTTP cancellation signal), and answers the client
+//! with the cancelled result a local backend gives.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,6 +23,26 @@ struct Held {
     calls: Mutex<Vec<Value>>,
     /// Every `notifications/cancelled`, whole.
     cancels: Mutex<Vec<Value>>,
+    /// How many held `tools/call` requests the gateway closed.
+    closed: std::sync::atomic::AtomicUsize,
+}
+
+/// Counts a held request as closed when the server drops its handler,
+/// which it does once the client closes the connection.
+struct ClosedOnDrop(Arc<Held>);
+
+impl Drop for ClosedOnDrop {
+    fn drop(&mut self) {
+        self.0
+            .closed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Held {
+    fn closed(&self) -> usize {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// An upstream that lists one tool, `work`, holds every call of it open,
@@ -53,6 +73,7 @@ async fn holding_upstream() -> (String, Arc<Held>) {
                     .into_response(),
                     "tools/call" => {
                         seen.calls.lock().unwrap().push(id.unwrap_or(Value::Null));
+                        let _closed = ClosedOnDrop(Arc::clone(&seen));
                         std::future::pending::<Response>().await
                     }
                     "notifications/cancelled" => {
@@ -96,7 +117,7 @@ fn engine_for(url: &str) -> FederationEngine {
 }
 
 #[tokio::test]
-async fn a_cancelled_call_stops_waiting_and_tells_the_upstream() {
+async fn a_cancelled_call_stops_waiting_and_closes_the_upstream_request() {
     let (url, held) = holding_upstream().await;
     let engine = engine_for(&url);
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -106,21 +127,21 @@ async fn a_cancelled_call_stops_waiting_and_tells_the_upstream() {
         None,
         FederationCaller::default(),
         None,
+        None,
         Some(&cancel),
     );
     let cancel_once_called = async {
-        let call_id = eventually(|| held.calls.lock().unwrap().first().cloned()).await;
+        eventually(|| held.calls.lock().unwrap().first().cloned()).await;
         cancel.cancel();
-        call_id
     };
-    let (outcome, call_id) = tokio::time::timeout(Duration::from_secs(10), async {
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(call, cancel_once_called)
     })
     .await
     .expect("the cancel ends the call while the upstream still holds it");
     assert!(matches!(outcome, Ok(None)), "{outcome:?}");
-    let notice = eventually(|| held.cancels.lock().unwrap().first().cloned()).await;
-    assert_eq!(notice["params"]["requestId"], call_id);
+    eventually(|| (held.closed() == 1).then_some(())).await;
+    assert!(held.cancels.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -135,6 +156,7 @@ async fn a_call_cancelled_before_it_starts_reaches_no_upstream() {
             "work",
             None,
             FederationCaller::default(),
+            None,
             None,
             Some(&cancel),
         )
@@ -165,8 +187,7 @@ async fn rpc_body(response: reqwest::Response) -> Value {
 
 /// The whole path: the client's `notifications/cancelled` for a running
 /// federated `tools/call` reaches the call over the cancellation bus, the
-/// upstream hears of it under its own request id, and the client gets the
-/// cancelled result.
+/// upstream request is closed, and the client gets the cancelled result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_cancel_ends_a_running_federated_tools_call() {
     let (url, held) = holding_upstream().await;
@@ -205,7 +226,11 @@ mcp:
     let client = reqwest::Client::new();
     // One caller across requests: a cancel names a request of its own
     // session.
-    let request = |body: Value| {
+    let request = |mut body: Value| {
+        body["params"]["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": crate::protocol::SUPPORTED_PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
         let mut builder = client
             .post(&endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -251,7 +276,7 @@ mcp:
         }))
         .send(),
     );
-    let upstream_id = eventually(|| held.calls.lock().unwrap().first().cloned()).await;
+    eventually(|| held.calls.lock().unwrap().first().cloned()).await;
     let cancelled = request(json!({
         "jsonrpc": "2.0", "method": "notifications/cancelled",
         "params": { "requestId": 7, "reason": "the user stopped it" }
@@ -274,7 +299,7 @@ mcp:
         "backend adapter 'federation' aborted: request cancelled while the call ran",
         "{body}"
     );
-    let notice = eventually(|| held.cancels.lock().unwrap().first().cloned()).await;
-    assert_eq!(notice["params"]["requestId"], upstream_id);
+    eventually(|| (held.closed() == 1).then_some(())).await;
+    assert!(held.cancels.lock().unwrap().is_empty());
     state.runtime.load_full().stop_cluster_listeners().await;
 }

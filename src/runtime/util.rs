@@ -245,7 +245,17 @@ pub(crate) fn build_watch_resource_fetcher(
                         return None;
                     }
                 };
-                let decoded = federated_resource_read_result(value);
+                let decoded = match federated_resource_read_result(value) {
+                    Ok(decoded) => decoded,
+                    Err(e) => {
+                        warn!(
+                            resource_uri = uri, error = %e,
+                            "watch resource fetcher: federated read is not a read result; \
+                             leaving snapshot unchanged for this poll tick"
+                        );
+                        return None;
+                    }
+                };
                 return decoded.contents.into_iter().find_map(|c| match c {
                     crate::protocol::ResourceContents::Text(t) => Some(t.text),
                     crate::protocol::ResourceContents::Blob(_) => None,
@@ -441,24 +451,31 @@ pub(crate) fn federated_prompt_get_result(
 
 /// Map an upstream MCP `resources/read` result into the gateway's
 /// `ResourceReadResult`. `ResourceContents` is serialize-only, so each
-/// content item is reconstructed by inspecting `text` / `blob`.
-pub(crate) fn federated_resource_read_result(value: serde_json::Value) -> ResourceReadResult {
-    let contents = value
-        .get("contents")
-        .and_then(|c| c.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(federated_resource_content)
-                .collect()
-        })
-        .unwrap_or_default();
-    ResourceReadResult {
-        contents,
+/// content item is reconstructed by inspecting `text` / `blob`. A result
+/// whose `resultType` is not `complete`, or that has no `contents` array,
+/// is not a read result and is refused.
+pub(crate) fn federated_resource_read_result(
+    value: serde_json::Value,
+) -> Result<ResourceReadResult, invocation::SurfaceDecodeError> {
+    if let Some(reason) =
+        crate::runtime::federation::upstream_result_refusal("resources/read", &value)
+    {
+        return Err(invocation::SurfaceDecodeError::MalformedResponse { reason });
+    }
+    let Some(items) = value.get("contents").and_then(|c| c.as_array()) else {
+        return Err(invocation::SurfaceDecodeError::MalformedResponse {
+            reason: "the upstream resources/read result has no contents array".to_owned(),
+        });
+    };
+    Ok(ResourceReadResult {
+        contents: items
+            .iter()
+            .filter_map(federated_resource_content)
+            .collect(),
         ttl_ms: None,
         cache_scope: None,
         cache_token: None,
-    }
+    })
 }
 
 /// SEP-1865: scan a `tools/list` page for UI-enabled tools, returning

@@ -10,8 +10,10 @@
 **Supported:** `2026-07-28`
 
 **Support policy:** MCPG serves one MCP revision. A request that names another
-revision, or names none, is refused with HTTP 400 and JSON-RPC `-32022`, with
-`data.supported: ["2026-07-28"]`. No JSON-RPC batch POST.
+revision is refused with HTTP 400 and JSON-RPC `-32022`, with
+`data.supported: ["2026-07-28"]`; an HTTP request without the
+`Mcp-Protocol-Version` header gets HTTP 400 and `-32020`. No JSON-RPC batch
+POST.
 
 ## Transport
 
@@ -19,13 +21,14 @@ revision, or names none, is refused with HTTP 400 and JSON-RPC `-32022`, with
 |---|---|
 | Streamable HTTP POST carrying exactly one JSON-RPC message | Supported |
 | JSON-RPC batch arrays on the primary endpoint | **Not supported** (rejected) |
-| `Mcp-Protocol-Version: 2026-07-28` (or the `_meta` protocol version) | Required |
-| `Mcp-Protocol-Version` with another value, or no version at all | **HTTP 400**, `-32022` (`data.requested` when a version was named) |
+| `Mcp-Protocol-Version: 2026-07-28` | Required |
+| `Mcp-Protocol-Version` with another value | **HTTP 400**, `-32022` (`data.requested`) |
+| No `Mcp-Protocol-Version` header | **HTTP 400**, `-32020` |
 | `Mcp-Protocol-Version` that is not valid UTF-8 | **HTTP 400**, `-32600` |
 | Authentication before the version check | Enforced: a caller without credentials gets the `401` challenge first |
 | `Mcp-Method` header (SEP-2243) | Required; must match the body method (`-32020` on mismatch) |
 | `Mcp-Name` header for `tools/call`, `prompts/get`, `resources/read` | Required; must match `params.name` / `params.uri` after `=?base64?…?=` decode (`-32020`) |
-| `Mcp-Param-{Name}` promotions | Validated against `params.arguments` |
+| `Mcp-Param-{Name}` promotions | Validated against `params.arguments` on `tools/call` and `events/*`; ignored on other methods |
 | `Mcp-Protocol-Version: 2026-07-28` on every response | Supported |
 | POST body cap (operator-tunable, default 4 MiB) | Supported via `server.max_request_body_mb` |
 | `Accept` header media-range parsing (q=0 rejection, prefix-collision-safe) | Supported |
@@ -42,7 +45,8 @@ revision, or names none, is refused with HTTP 400 and JSON-RPC `-32022`, with
 | Area | Status |
 |---|---|
 | `server/discover` → `DiscoverResult` (capabilities, extensions, `supportedVersions`, `ttlMs` / `cacheScope`) | Supported |
-| `_meta` `protocolVersion` / `clientInfo` / `clientCapabilities` (SEP-2575) | Required on `server/discover`; on every id-bearing method with `server.enforce_request_meta` |
+| `_meta` `protocolVersion` / `clientCapabilities` | Required on every id-bearing request (HTTP 400, `-32602`); `server.enforce_request_meta: false` lifts it except on `server/discover`. `clientInfo` is optional |
+| `_meta` `serverInfo` on results | Supported on every result |
 | `_meta` `logLevel` (per-request log floor) | Supported; absent ⇒ no `notifications/message` for the request |
 | `id` MUST be string or number (null/bool/object/array rejected) | Supported |
 | `_meta.progressToken` MUST be string or non-empty number | Supported |
@@ -66,14 +70,20 @@ revision, or names none, is refused with HTTP 400 and JSON-RPC `-32022`, with
 | `tasks/get` / `tasks/update` / `tasks/cancel` | Supported; principal-keyed ownership | n/a |
 | `notifications/tasks` on `subscriptions/listen` | Supported | n/a |
 | MRTR `InputRequiredResult` + retry with `requestState` / `inputResponses` | Supported; single- and multi-entry | n/a |
-| `elicitation/create` (form mode) input request | Supported, gated on the request's `clientCapabilities.elicitation` | n/a |
+| A step that needs an undeclared client capability | `-32021` with `data.requiredCapabilities` (HTTP 400), or the step is skipped with `skip_if_unsupported` | n/a |
+| MRTR retry of another method or name than the one that suspended | Refused with `-32602`; the `requestState` stays unspent | n/a |
+| Steps after an MRTR resume | Run with the retry's request id, client capabilities, `logLevel` and cancellation | n/a |
+| Progress / log notifications of concurrent calls in one session | Each response carries only its own call's notifications | n/a |
+| `elicitation/create` (form mode) input request | Supported, gated on the request's `clientCapabilities.elicitation` (form) | n/a |
+| Accepted form-mode answer `content` | Checked against `requestedSchema`; a mismatch is refused with `-32602` | n/a |
 | `elicitation/create` (URL mode) input request | Supported, gated on `clientCapabilities.elicitation.url` | n/a |
 | `sampling/createMessage` input request | Supported, gated on `clientCapabilities.sampling` | n/a |
-| `sampling/createMessage` with `tools` / `toolChoice` | Supported; either field requires `clientCapabilities.sampling.tools` (fail-closed) | n/a |
+| `sampling/createMessage` with `tools` / `toolChoice` | Supported; either field requires `clientCapabilities.sampling.tools` (else `-32021`) | n/a |
 | `sampling/createMessage` with `includeContext` (typed enum None/ThisServer/AllServers) | Supported, gated on `clientCapabilities.sampling.context` | n/a |
 | `sampling/createMessage` `maxTokens` always serialised (REQUIRED field) | Supported; pipeline sentinel `0` substitutes `DEFAULT_SAMPLING_MAX_TOKENS = 4096` | n/a |
 | `SamplingMessage::ToolResult.content` restricted to text/image/audio/resource | Enforced by type system | n/a |
-| `elicitation/create.requestedSchema` SEP-1330 primitive-only validation | Supported; non-primitive properties rejected with `mcpg_elicitation_schema_rejected_total` | n/a |
+| `elicitation/create.requestedSchema` `PrimitiveSchemaDefinition` validation (SEP-1330, SEP-1034 defaults) | Refused at config load; a schema that reaches the runtime unchecked is rejected with `mcpg_elicitation_schema_rejected_total` | n/a |
+| `sampling/createMessage` `toolChoice`, `role`, tool shape | `toolChoice` is `{mode: auto\|required\|none}`, `role` is `user\|assistant`, each tool needs `name` + `inputSchema` `type: object`; checked at config load | n/a |
 | `roots/list` input request | Supported, gated on `clientCapabilities.roots` | n/a |
 | Incremental scope guidance (`error="insufficient_scope", scope="..."`) | Supported when auth/policy layer supplies the scopes | n/a |
 

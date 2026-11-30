@@ -1526,6 +1526,21 @@ fn a_login_without_offline_access_warns() {
 }
 
 #[test]
+fn enabled_dynamic_registration_warns_that_it_is_deprecated() {
+    let mut config = base();
+    let dcr = &mut interactive(&mut config).dynamic_client_registration;
+    dcr.enabled = true;
+    dcr.allow_open = true;
+    let found = warnings(&config);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("deprecates Dynamic Client Registration"),
+        "{}",
+        found[0]
+    );
+}
+
+#[test]
 fn a_canonical_url_on_another_origin_warns() {
     let mut config = base();
     config.gateway.server.canonical_url = Some("https://gw.example.com".to_owned());

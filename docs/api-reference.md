@@ -33,10 +33,13 @@ Supported:  2026-07-28
 Transport rules:
 - `POST /mcp` accepts exactly one JSON-RPC request or notification body
 - JSON-RPC batch arrays are rejected on the primary endpoint
-- every request names the version, with the `Mcp-Protocol-Version: 2026-07-28`
-  header or the `_meta` key `io.modelcontextprotocol/protocolVersion`
-- a request that names another version, or none, gets HTTP `400` and JSON-RPC
-  `-32022` with `data.supported: ["2026-07-28"]`
+- every request names the version in the `Mcp-Protocol-Version: 2026-07-28`
+  header and in the `_meta` key `io.modelcontextprotocol/protocolVersion`
+- a request that names another version gets HTTP `400` and JSON-RPC `-32022`
+  with `data.supported: ["2026-07-28"]`
+- a request without the `Mcp-Protocol-Version` header gets HTTP `400` and
+  JSON-RPC `-32020` (`HeaderMismatch`), also with
+  `data.supported: ["2026-07-28"]`
 - authentication runs before the version check, so a caller without
   credentials gets the `401` challenge first
 - every response carries `Mcp-Protocol-Version: 2026-07-28`
@@ -57,7 +60,8 @@ Transport rules:
   `params.name`) and `resources/read` (the `params.uri`); a non-ASCII value is
   sent as `=?base64?…?=`
 - `Mcp-Param-{Name}: {value}` — Optional promotions of tool arguments the
-  tool's `inputSchema` marks with `x-mcp-header`; each must equal the argument
+  tool's `inputSchema` marks with `x-mcp-header`; each must equal the argument.
+  A method that defines no such header ignores it
 
 No session or resume-cursor request header is read.
 
@@ -78,14 +82,18 @@ Every request carries its client context in `params._meta`:
 
 | Key | Value |
 |---|---|
-| `io.modelcontextprotocol/protocolVersion` | `"2026-07-28"` |
-| `io.modelcontextprotocol/clientInfo` | `{ "name": …, "version": … }` |
-| `io.modelcontextprotocol/clientCapabilities` | The client's capabilities (`elicitation`, `sampling`, `roots`, `extensions`) |
+| `io.modelcontextprotocol/protocolVersion` | Required. `"2026-07-28"` |
+| `io.modelcontextprotocol/clientInfo` | Optional. `{ "name": …, "version": … }` |
+| `io.modelcontextprotocol/clientCapabilities` | Required. The client's capabilities (`elicitation`, `sampling`, `roots`, `extensions`) |
 | `io.modelcontextprotocol/logLevel` | Optional. The request's log floor; absent ⇒ no `notifications/message` for the request |
 | `io.modelcontextprotocol/progressToken` | Optional. Progress token for the request |
 
-`server/discover` requires the first three keys. Other methods require them
-when `gateway.server.enforce_request_meta` is `true`.
+A request without a required key is refused with HTTP `400` and `-32602`.
+`gateway.server.enforce_request_meta: false` lifts the check on every method
+but `server/discover`, for clients that do not send the keys.
+
+Every result carries `_meta["io.modelcontextprotocol/serverInfo"]`, the
+server's `{ "name", "version" }`.
 
 The gateway reads the client's extensions from
 `clientCapabilities.extensions` on each request, and from nowhere else. An
@@ -276,7 +284,13 @@ client that declared the `io.modelcontextprotocol/tasks` extension, answers
 `resultType: "task"` with a `taskId`, `ttlMs` and `pollIntervalMs`. The client
 polls `tasks/get`, answers input with `tasks/update`, and cancels with
 `tasks/cancel`. The gateway declares the extension as
-`"io.modelcontextprotocol/tasks": {}`. A `tasks/get`, `tasks/update` or
+`"io.modelcontextprotocol/tasks": {}`. A tool result, also one with
+`isError: true`, ends the task as `completed` with the result in `result`;
+`failed` (with `error`) means a JSON-RPC error. `tasks/update` with an empty
+or malformed `inputResponses` gets `-32602` and the task stays
+`input_required`. `tasks/cancel` of a task that already finished is
+acknowledged with an empty result, and the task keeps its status. Each
+`notifications/tasks` carries the same task object as `tasks/get`. A `tasks/get`, `tasks/update` or
 `tasks/cancel` request, or a `subscriptions/listen` request for `taskIds`, that
 does not declare the extension gets HTTP 400 with error `-32021` (Missing
 Required Client Capability) and
@@ -436,7 +450,9 @@ outcome. The table below pins the cases where both are relevant.
 | 200  | n/a        | `InputRequiredResult` | `resultType: "input_required"`; the client retries with `requestState` + `inputResponses`. |
 | 200  | `-32602`   | `tools/call` with bad arguments | `isError: true` `ToolCallResult` is still 200 + success envelope. Distinct from protocol `-32602`. |
 | 202  | n/a        | Notification accepted | |
-| 400  | `-32022`   | Protocol version absent or not `2026-07-28` | `data.supported: ["2026-07-28"]`; `data.requested` when a version was named. |
+| 400  | `-32022`   | Protocol version not `2026-07-28` | `data.supported: ["2026-07-28"]`; `data.requested` names the version. |
+| 400  | `-32020`   | `Mcp-Protocol-Version` header absent | `data.supported: ["2026-07-28"]`. |
+| 400  | `-32602`   | Request `_meta` without `protocolVersion` or `clientCapabilities` | |
 | 400  | `-32020`   | `Mcp-Method`, `Mcp-Name` or `Mcp-Param-*` header does not match the body | |
 | 400  | `-32600`   | `id` violates JSON-RPC 2.0 (null, bool, object, array, empty string) | |
 | 400  | `-32600`   | `Mcp-Protocol-Version` header is not valid UTF-8 | |

@@ -28,6 +28,7 @@ pub mod control_plane;
 pub mod credentials;
 pub mod debug;
 pub mod diagnostics;
+pub(crate) mod elicitation;
 pub mod encrypted;
 pub mod events;
 pub mod feature_flags;
@@ -1052,7 +1053,7 @@ impl AppConfig {
 
     fn validate_bindings(&self) -> Result<()> {
         let mut seen_names = std::collections::HashSet::new();
-        for (i, (_kind, binding)) in self.all_bindings().enumerate() {
+        for (i, (kind, binding)) in self.all_bindings().enumerate() {
             let path = format!("bindings[{}]", i);
             if binding.name.trim().is_empty() {
                 return Err(anyhow::anyhow!("{}.name must not be empty", path));
@@ -1107,6 +1108,18 @@ impl AppConfig {
                         path
                     ));
                 }
+                // A tool's `inputSchema` is `type: "object"`; one that
+                // omits `type` is published with it.
+                if matches!(kind, BackendKind::Tool)
+                    && schema.get("$schema_ref").is_none()
+                    && schema.get("type").is_some_and(|t| t != "object")
+                {
+                    return Err(anyhow::anyhow!(
+                        "{}.input_schema type must be \"object\" (MCP Tool.inputSchema), got {}",
+                        path,
+                        schema["type"]
+                    ));
+                }
                 // Skip JSON Schema compilation if this is a $schema_ref — the
                 // resolved schema is checked in `resolve_schema_refs`, both as
                 // a registry entry and again after substitution.
@@ -1149,7 +1162,19 @@ impl AppConfig {
                             icon.src
                         ));
                     }
+                    if let Some(problem) = icon.problem() {
+                        return Err(anyhow::anyhow!("{path}.icons[{icon_i}]: {problem}"));
+                    }
                 }
+            }
+            // The runtime reads a pipeline's spec into its typed steps and
+            // drops one that does not read, so the refusal happens here.
+            if binding.backend.kind == "pipeline" {
+                let pipeline = serde_json::from_value::<PipelineBackendConfig>(
+                    serde_json::Value::Object(binding.backend.spec.clone()),
+                )
+                .map_err(|e| anyhow::anyhow!("{path} (`{}`): pipeline: {e}", binding.name))?;
+                elicitation::validate_pipeline_steps(&pipeline.steps, &path)?;
             }
             binding.governance.validate(&path)?;
             if let Some(ref retry) = binding.retry {

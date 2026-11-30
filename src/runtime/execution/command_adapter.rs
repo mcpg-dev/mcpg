@@ -40,6 +40,9 @@ pub(super) fn execute_command_with_optional_input(
         if let Some(ref ts) = tp.tracestate {
             command.env("TRACESTATE", ts);
         }
+        if let Some(ref baggage) = tp.baggage {
+            command.env("BAGGAGE", baggage);
+        }
     }
     if stdin_input.is_some() {
         command.stdin(Stdio::piped());

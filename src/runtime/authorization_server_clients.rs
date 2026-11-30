@@ -57,6 +57,14 @@ pub(super) const CLIENT_ASSERTION_ALGS: [(Algorithm, &str); 9] = [
 /// Furthest ahead a client assertion's `exp` may lie; it also bounds how
 /// long a used `jti` is remembered.
 const MAX_CLIENT_ASSERTION_LIFETIME_SECS: u64 = 300;
+/// The grant types a metadata document client may use here.
+const DOCUMENT_GRANT_TYPES: [&str; 3] = [
+    "authorization_code",
+    "refresh_token",
+    "urn:ietf:params:oauth:grant-type:jwt-bearer",
+];
+/// The response types a metadata document client may use here.
+const DOCUMENT_RESPONSE_TYPES: [&str; 1] = ["code"];
 /// Key namespace of used client assertions in the replay ledger.
 const CLIENT_ASSERTION_KEY_PREFIX: &str = "ema_client_jti/";
 /// Largest client metadata document read, the size the draft recommends
@@ -161,7 +169,7 @@ impl InteractiveProfile {
 
     /// A metadata document's at `url`. It must name the client
     /// (`client_name`) and list `redirect_uris`; `response_types` is absent
-    /// or `["code"]`; `grant_types`, `[authorization_code]` when absent
+    /// or holds `code`; `grant_types`, `[authorization_code]` when absent
     /// (RFC 7591 §2), must hold `authorization_code`, and a refresh token
     /// is issued only when it holds `refresh_token`.
     fn from_document(
@@ -194,9 +202,9 @@ impl InteractiveProfile {
             _ if name.is_none() => Some(AuthorizeClientError::InvalidDocument(
                 "it carries no client_name, which the consent page shows".to_owned(),
             )),
-            (_, Ok(Some(types)), _) if types.is_empty() || types.iter().any(|t| *t != "code") => {
+            (_, Ok(Some(types)), _) if !types.contains(&"code") => {
                 Some(AuthorizeClientError::InvalidDocument(
-                    "its response_types must be [\"code\"] when present".to_owned(),
+                    "its response_types must hold \"code\" when present".to_owned(),
                 ))
             }
             (_, _, Ok(Some(grants))) if !grants.contains(&"authorization_code") => {
@@ -1172,6 +1180,8 @@ struct ClientMetadataDocument {
     #[serde(default)]
     token_endpoint_auth_method: Option<String>,
     #[serde(default)]
+    token_endpoint_auth_methods_supported: Option<serde_json::Value>,
+    #[serde(default)]
     jwks_uri: Option<String>,
     #[serde(default)]
     jwks: Option<serde_json::Value>,
@@ -1260,61 +1270,81 @@ pub(super) fn client_from_document_body(
                 .to_owned(),
         ));
     }
+    // A malformed member is read loosely here; the authorization endpoint
+    // refuses it.
+    for (member, value, supported) in [
+        (
+            "grant_types",
+            document.grant_types.as_ref(),
+            &DOCUMENT_GRANT_TYPES[..],
+        ),
+        (
+            "response_types",
+            document.response_types.as_ref(),
+            &DOCUMENT_RESPONSE_TYPES[..],
+        ),
+    ] {
+        if let Ok(Some(declared)) = string_array(value, member)
+            && !declared.iter().any(|kind| supported.contains(kind))
+        {
+            return Err(FetchFailure::Rejected(format!(
+                "its {member} name none of the ones this server supports ({})",
+                supported.join(", ")
+            )));
+        }
+    }
+    // An absent `grant_types` keeps ID-JAG redemption open, as it always
+    // was for a document client; a declared one decides.
+    let redeems_id_jags = match string_array(document.grant_types.as_ref(), "grant_types") {
+        Ok(Some(grants)) => grants.contains(&ClientGrantType::JwtBearer.as_str()),
+        _ => true,
+    };
     let interactive = InteractiveProfile::from_document(url, &document, config);
-    // A document that publishes keys but names no method authenticates
-    // with them, as a registered client does: read as public, anyone
-    // holding one of its ID-JAGs could redeem it without the key.
-    let publishes_keys = document.jwks.is_some() || document.jwks_uri.is_some();
-    let auth = match document.token_endpoint_auth_method.as_deref() {
-        None if !publishes_keys => ClientAuth::Public,
-        Some("none") => ClientAuth::Public,
-        None | Some("private_key_jwt") => {
-            let keys = match (document.jwks, document.jwks_uri) {
-                (Some(jwks), None) => ClientKeys::Inline(
-                    parse_public_jwks(&jwks)
-                        .map_err(|e| FetchFailure::Rejected(format!("its jwks {e}")))?,
-                ),
-                (None, Some(uri)) => {
-                    enforce_discovery_url_safety(
-                        &uri,
-                        &config.allowed_hosts,
-                        config.allow_private_network,
-                    )
-                    .map_err(|e| FetchFailure::Rejected(format!("its jwks_uri is refused: {e}")))?;
-                    ClientKeys::Remote {
-                        uri,
-                        allowed_hosts: config.allowed_hosts.clone(),
-                        allow_private: config.allow_private_network,
-                        cache: KeyCache::default(),
-                    }
+    let methods = document_auth_methods(&document)?;
+    let declares = |method: &str| methods.iter().any(|declared| declared == method);
+    let auth = if declares("private_key_jwt") {
+        let keys = match (document.jwks, document.jwks_uri) {
+            (Some(jwks), None) => ClientKeys::Inline(
+                parse_public_jwks(&jwks)
+                    .map_err(|e| FetchFailure::Rejected(format!("its jwks {e}")))?,
+            ),
+            (None, Some(uri)) => {
+                enforce_discovery_url_safety(
+                    &uri,
+                    &config.allowed_hosts,
+                    config.allow_private_network,
+                )
+                .map_err(|e| FetchFailure::Rejected(format!("its jwks_uri is refused: {e}")))?;
+                ClientKeys::Remote {
+                    uri,
+                    allowed_hosts: config.allowed_hosts.clone(),
+                    allow_private: config.allow_private_network,
+                    cache: KeyCache::default(),
                 }
-                (Some(_), Some(_)) => {
-                    return Err(FetchFailure::Rejected(
-                        "it sets both jwks and jwks_uri; RFC 7591 allows one".to_owned(),
-                    ));
-                }
-                (None, None) => {
-                    return Err(FetchFailure::Rejected(
-                        "it declares private_key_jwt without jwks or jwks_uri".to_owned(),
-                    ));
-                }
-            };
-            ClientAuth::PrivateKeyJwt {
-                keys,
-                accept_token_endpoint_audience: false,
             }
+            (Some(_), Some(_)) => {
+                return Err(FetchFailure::Rejected(
+                    "it sets both jwks and jwks_uri; RFC 7591 allows one".to_owned(),
+                ));
+            }
+            (None, None) => {
+                return Err(FetchFailure::Rejected(
+                    "it declares private_key_jwt without jwks or jwks_uri".to_owned(),
+                ));
+            }
+        };
+        ClientAuth::PrivateKeyJwt {
+            keys,
+            accept_token_endpoint_audience: false,
         }
-        Some(method @ ("client_secret_basic" | "client_secret_post" | "client_secret_jwt")) => {
-            return Err(FetchFailure::Rejected(format!(
-                "it declares {method}, and a metadata document client cannot use a shared secret"
-            )));
-        }
-        Some(other) => {
-            return Err(FetchFailure::Rejected(format!(
-                "it declares token_endpoint_auth_method {}, which this server does not support",
-                echo(other)
-            )));
-        }
+    } else if declares("none") {
+        ClientAuth::Public
+    } else {
+        return Err(FetchFailure::Rejected(format!(
+            "it declares no token endpoint authentication method this server supports \
+             (none, private_key_jwt): {}",
+            echo(&methods.join(", "))
+        )));
     };
     // A malformed value counts as `true`, the stricter reading.
     let dpop_bound_access_tokens = document
@@ -1325,13 +1355,51 @@ pub(super) fn client_from_document_body(
         client_id: url.to_owned(),
         auth,
         interactive,
-        redeems_id_jags: true,
+        redeems_id_jags,
         dpop_bound_access_tokens,
     })
 }
 
+/// The token endpoint authentication methods a document declares:
+/// `token_endpoint_auth_methods_supported`, else the singular
+/// `token_endpoint_auth_method`, else `none` (never RFC 7591's
+/// `client_secret_basic` default). A method built on a shared secret
+/// refuses the whole document.
+fn document_auth_methods(document: &ClientMetadataDocument) -> Result<Vec<String>, FetchFailure> {
+    let supported = string_array(
+        document.token_endpoint_auth_methods_supported.as_ref(),
+        "token_endpoint_auth_methods_supported",
+    )
+    .map_err(FetchFailure::Rejected)?;
+    let single = document.token_endpoint_auth_method.as_deref();
+    let methods: Vec<String> = match (supported, single) {
+        (Some(list), Some(one)) if !list.contains(&one) => {
+            return Err(FetchFailure::Rejected(format!(
+                "its token_endpoint_auth_method {} is not one of its \
+                 token_endpoint_auth_methods_supported",
+                echo(one)
+            )));
+        }
+        (Some(list), _) => list.into_iter().map(str::to_owned).collect(),
+        (None, Some(one)) => vec![one.to_owned()],
+        (None, None) => vec!["none".to_owned()],
+    };
+    if let Some(method) = methods.iter().find(|method| {
+        matches!(
+            method.as_str(),
+            "client_secret_basic" | "client_secret_post" | "client_secret_jwt"
+        )
+    }) {
+        return Err(FetchFailure::Rejected(format!(
+            "it declares {method}, and a metadata document client cannot use a shared secret"
+        )));
+    }
+    Ok(methods)
+}
+
 /// Why `url` cannot be a client identifier: the draft requires an `https`
-/// URL with a path and no dot segments, fragment or userinfo. It must also
+/// URL with a path other than `/` and no dot segments, fragment or
+/// userinfo. It must also
 /// be the URL the fetch requests, character for character: a parser
 /// rewrites encoded dot segments, `\`, control characters, an upper-case
 /// host and a default port.
@@ -1362,6 +1430,9 @@ pub(super) fn client_id_url_problem(url: &str, allow_http: bool) -> Option<&'sta
         .split('?')
         .next()
         .unwrap_or_default();
+    if path == "/" {
+        return Some("must have a path other than `/`");
+    }
     if path
         .split('/')
         .any(|segment| segment == "." || segment == "..")
@@ -1452,7 +1523,8 @@ async fn fetch_client_jwks(
 /// GET `url`, which a client chose, over a pinned client (the host is
 /// resolved first and refused when any address is private, unless
 /// `allow_private`; no redirect is followed), reading at most `max_bytes`
-/// of the body. A client error, a redirect or an oversized body is
+/// of the body. Only `200 OK` serves. Another 2xx, a client error, a
+/// redirect or an oversized body is
 /// `Rejected`; a network or server failure, a timeout or a rate limit is
 /// `Transient`.
 async fn fetch_pinned(
@@ -1469,7 +1541,7 @@ async fn fetch_pinned(
         .map_err(|e| FetchFailure::Transient(anyhow::anyhow!("fetching {url}: {e}")))?;
     check_answering_address(&response, url, allow_private)?;
     let status = response.status();
-    if !status.is_success() {
+    if status != reqwest::StatusCode::OK {
         return Err(status_failure(url, status));
     }
     let headers = response.headers().clone();

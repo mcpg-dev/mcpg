@@ -95,7 +95,9 @@ pub struct AccessConfig {
     /// Refuse every MCP request (`POST`, `GET` and `DELETE` on the MCP
     /// path, every JSON-RPC method including `server/discover` and
     /// `*/list`) from a caller below `verified` with HTTP 401 and the
-    /// `WWW-Authenticate: Bearer resource_metadata="…"` challenge. An
+    /// `WWW-Authenticate: Bearer resource_metadata="…"` challenge; without
+    /// `resource_metadata` the challenge names no pointer, and an OAuth
+    /// verifier draws a warning at config load. An
     /// OAuth or EMA client that authenticates only after a 401 starts
     /// its flow from that challenge; with this off, an anonymous
     /// `server/discover` succeeds and such a client never
@@ -308,12 +310,18 @@ pub struct ClientIdMetadataDocumentsConfig {
     /// Hosts whose `https://` `client_id` URLs are accepted without a
     /// `clients[]` entry (an exact host, or a parent domain of it). The
     /// gateway fetches such a document with no redirects and at most
-    /// 5 KiB, requires its `client_id` to equal the URL exactly, and reads
-    /// `token_endpoint_auth_method` from it: `none`, or `private_key_jwt`
-    /// with the document's `jwks` or `jwks_uri`, whose host must also be
-    /// listed here. Without the member, a document that publishes keys is
-    /// `private_key_jwt` and one that publishes none is `none`. A
-    /// shared-secret method is refused. While `dpop.enabled`, a document's
+    /// 5 KiB, needs `200 OK`, requires its `client_id` to equal the URL
+    /// exactly, and reads `token_endpoint_auth_methods_supported` (else
+    /// `token_endpoint_auth_method`, which must then be in the list when
+    /// both are set) from it: `private_key_jwt` when listed, with the
+    /// document's `jwks` or `jwks_uri`, whose host must also be listed
+    /// here; else `none`. Without either member the client is `none`. A
+    /// shared-secret method, or no method the gateway supports, is
+    /// refused. Of `grant_types` and `response_types` only the values the
+    /// gateway supports count, and a document that lists none of them is
+    /// refused; a listed `grant_types` without
+    /// `urn:ietf:params:oauth:grant-type:jwt-bearer` redeems no ID-JAG.
+    /// While `dpop.enabled`, a document's
     /// `dpop_bound_access_tokens` (RFC 9449 §5.2) is read: any value but
     /// `false` requires a DPoP proof on every token request of the client.
     /// The `client_id` URL must be in
@@ -1519,7 +1527,8 @@ pub struct OAuthResourceMetadataConfig {
     /// explicit list is published as written, so with
     /// `authorization_server` it must name that issuer exactly as
     /// configured there, a trailing `/` included, or EMA clients cannot
-    /// discover it.
+    /// discover it. A list that is empty and derives nothing warns at
+    /// config load: an MCP client needs at least one entry.
     #[serde(default)]
     pub authorization_servers: Vec<String>,
     /// Scopes supported by this resource. Also sent as the `scope`
@@ -1527,6 +1536,9 @@ pub struct OAuthResourceMetadataConfig {
     /// unauthenticated 401, as the scopes a client requests first; one
     /// that is not an RFC 6749 scope token (a space, `"`, `\`, a control
     /// or non-ASCII character) is left out of the challenge.
+    /// `offline_access` is left out of both the metadata and the
+    /// challenge, with a warning at config load: a refresh token is no
+    /// requirement of the resource.
     #[serde(default)]
     pub scopes_supported: Vec<String>,
     /// Bearer token presentation methods. Defaults to `["header"]`.

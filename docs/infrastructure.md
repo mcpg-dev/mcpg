@@ -106,8 +106,9 @@ pub trait PipelineStore: Send + Sync {
     fn save_pending_server_request(...) -> Result<()>;
     fn load_pending_server_request(...) -> Result<Option<PendingServerRequest>>;
     fn delete_pending_server_request(...) -> Result<()>;
-    fn store_pending_delivery(...) -> Result<String>;
-    fn take_pending_deliveries(&self, session_id: &str) -> Result<Vec<DeliveryMessage>>;
+    fn store_pending_delivery(&self, session_id: &str, request_id: &str, message: &DeliveryMessage) -> Result<()>;
+    fn take_pending_deliveries(&self, session_id: &str, request_id: &str) -> Result<Vec<DeliveryMessage>>;
+    fn discard_session_deliveries(&self, session_id: &str) -> Result<()>;
     fn list_expired_pipelines(&self) -> Result<Vec<String>>;
 }
 ```
@@ -242,10 +243,13 @@ The delivery bus is selected automatically based on available infrastructure:
 ### Pending Deliveries
 
 A `log` or `progress` pipeline step stores its notification as a **pending
-delivery** on the request's session row. After a `tools/call` returns, the
-transport drains them with `take_pending_deliveries(session_id)` and, when
-there are any, answers with a per-request SSE stream (notifications first,
-then the result).
+delivery** keyed by the session and the gateway request id. After a
+`tools/call` returns, the transport drains that request's backlog with
+`take_pending_deliveries(session_id, request_id)` and, when there are any,
+answers with a per-request SSE stream (notifications first, then the
+result). Concurrent calls in one session never receive each other's
+notifications; what a non-terminal (`input_required`, `task`) result leaves
+buffered is dropped.
 
 ### Message Types
 

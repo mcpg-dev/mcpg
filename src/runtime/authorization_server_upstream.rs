@@ -1175,6 +1175,7 @@ impl<'a> LoginIdp<'a> {
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "token_endpoint_auth_method": credential.token_endpoint_auth_method(),
+            "token_endpoint_auth_methods_supported": [credential.token_endpoint_auth_method()],
         });
         if let Some(uri) = settings.effective_client_uri(server_info) {
             document["client_uri"] = serde_json::json!(uri);

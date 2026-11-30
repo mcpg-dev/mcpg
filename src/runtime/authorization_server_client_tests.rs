@@ -588,7 +588,11 @@ async fn a_metadata_document_client_redeems_as_a_public_client() {
             "client_id": "{url}",
             "client_name": "Agent",
             "token_endpoint_auth_method": "none",
-            "grant_types": ["authorization_code", "refresh_token"],
+            "grant_types": [
+                "authorization_code",
+                "refresh_token",
+                "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            ],
         }),
         1,
     )
@@ -718,7 +722,7 @@ async fn unusable_metadata_documents_are_refused() {
         ),
         (
             serde_json::json!({ "client_id": "{url}", "token_endpoint_auth_method": "tls_client_auth" }),
-            "does not support",
+            "no token endpoint authentication method this server supports",
         ),
         (
             serde_json::json!({ "client_id": "{url}", "token_endpoint_auth_method": "private_key_jwt" }),
@@ -745,11 +749,11 @@ async fn unusable_metadata_documents_are_refused() {
     }
 }
 
-/// A document that publishes keys but names no method authenticates with
-/// them: read as public, anyone holding one of its ID-JAGs could redeem
-/// it without the client's key.
+/// A document that names no method is `none`, even when it publishes
+/// keys (CIMD §5): RFC 7591's `client_secret_basic` default never applies,
+/// and an assertion from such a client is refused.
 #[tokio::test]
-async fn a_document_with_keys_and_no_method_is_private_key_jwt() {
+async fn a_document_with_keys_and_no_method_is_public() {
     let key = client_key("doc-key");
     let (_host, url) = document_host(
         serde_json::json!({ "client_id": "{url}", "jwks": key.jwks }),
@@ -757,20 +761,142 @@ async fn a_document_with_keys_and_no_method_is_private_key_jwt() {
     )
     .await;
     let server = server_with_documents(Vec::new()).await;
+    let err = refusal(
+        &server,
+        assertion_form(url, sign_assertion(&key, &assertion_claims(url))),
+    )
+    .await;
+    assert_eq!(err.error, "invalid_client", "{}", err.description);
+    server
+        .handle_token_request(public_form(url), None)
+        .await
+        .expect("a public client redeems with its client_id alone");
+}
+
+/// `token_endpoint_auth_methods_supported` decides over the singular
+/// member: `private_key_jwt` is required when listed, the singular must be
+/// one of the list, and a list of methods this server lacks is refused.
+#[tokio::test]
+async fn the_plural_auth_methods_member_is_read() {
+    let key = client_key("doc-key");
+    let (_host, url) = document_host(
+        serde_json::json!({
+            "client_id": "{url}",
+            "token_endpoint_auth_methods_supported": ["tls_client_auth", "private_key_jwt", "none"],
+            "jwks": key.jwks,
+        }),
+        1,
+    )
+    .await;
+    let server = server_with_documents(Vec::new()).await;
     let err = refusal(&server, public_form(url)).await;
-    assert_eq!(err.error, "invalid_client");
-    assert!(
-        err.description.contains("private_key_jwt"),
-        "{}",
-        err.description
-    );
+    assert_eq!(err.error, "invalid_client", "{}", err.description);
     server
         .handle_token_request(
             assertion_form(url, sign_assertion(&key, &assertion_claims(url))),
             None,
         )
         .await
-        .expect("the document's key verifies the assertion");
+        .expect("the listed private_key_jwt is required and verifies");
+
+    for (document, expected) in [
+        (
+            serde_json::json!({
+                "client_id": "{url}",
+                "token_endpoint_auth_method": "private_key_jwt",
+                "token_endpoint_auth_methods_supported": ["none"],
+            }),
+            "is not one of its token_endpoint_auth_methods_supported",
+        ),
+        (
+            serde_json::json!({
+                "client_id": "{url}",
+                "token_endpoint_auth_methods_supported": ["tls_client_auth"],
+            }),
+            "no token endpoint authentication method this server supports",
+        ),
+        (
+            serde_json::json!({
+                "client_id": "{url}",
+                "token_endpoint_auth_methods_supported": [],
+            }),
+            "no token endpoint authentication method this server supports",
+        ),
+        (
+            serde_json::json!({
+                "client_id": "{url}",
+                "token_endpoint_auth_methods_supported": ["none", "client_secret_basic"],
+            }),
+            "shared secret",
+        ),
+    ] {
+        let (_host, url) = document_host(document.clone(), 1).await;
+        let server = server_with_documents(Vec::new()).await;
+        let err = refusal(&server, public_form(url)).await;
+        assert_eq!(err.error, "invalid_client", "{document}");
+        assert!(
+            err.description.contains(expected),
+            "{document}: {}",
+            err.description
+        );
+    }
+}
+
+/// Only the grant and response types this server supports count (CIMD
+/// §6); a document that declares none of either is refused, and a
+/// declared `grant_types` without jwt-bearer redeems no ID-JAG.
+#[tokio::test]
+async fn grant_and_response_types_are_filtered() {
+    for (document, expected) in [
+        (
+            serde_json::json!({ "client_id": "{url}", "grant_types": ["implicit"] }),
+            "its grant_types name none",
+        ),
+        (
+            serde_json::json!({ "client_id": "{url}", "response_types": ["token"] }),
+            "its response_types name none",
+        ),
+    ] {
+        let (_host, url) = document_host(document.clone(), 1).await;
+        let server = server_with_documents(Vec::new()).await;
+        let err = refusal(&server, public_form(url)).await;
+        assert_eq!(err.error, "invalid_client", "{document}");
+        assert!(
+            err.description.contains(expected),
+            "{document}: {}",
+            err.description
+        );
+    }
+    let (_host, url) = document_host(
+        serde_json::json!({
+            "client_id": "{url}",
+            "grant_types": ["authorization_code", "password"],
+            "response_types": ["code", "token"],
+        }),
+        1,
+    )
+    .await;
+    let server = server_with_documents(Vec::new()).await;
+    let err = refusal(&server, public_form(url)).await;
+    assert_eq!(err.error, "unauthorized_client", "{}", err.description);
+}
+
+/// The document is served with `200 OK` alone (CIMD §6).
+#[tokio::test]
+async fn a_document_needs_200_ok() {
+    let host = wiremock::MockServer::start().await;
+    let url = leak(format!("{}/client.json", host.uri()));
+    wiremock::Mock::given(wiremock::matchers::path("/client.json"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(203)
+                .set_body_json(serde_json::json!({ "client_id": url })),
+        )
+        .mount(&host)
+        .await;
+    let server = server_with_documents(Vec::new()).await;
+    let err = refusal(&server, public_form(url)).await;
+    assert_eq!(err.error, "invalid_client", "{}", err.description);
+    assert!(err.description.contains("203"), "{}", err.description);
 }
 
 /// A rate limit or a timeout from the document host may heal: the last
@@ -936,6 +1062,11 @@ fn client_id_urls_follow_the_draft() {
     assert_eq!(problem("https://agent.example/c?v=1"), None);
     assert!(problem("http://agent.example/client.json").is_some());
     assert!(problem("https://agent.example").is_some(), "no path");
+    assert!(problem("https://agent.example/").is_some(), "the path `/`");
+    assert!(
+        problem("https://agent.example/?v=1").is_some(),
+        "the path `/`"
+    );
     assert!(problem("https://agent.example/a/../client.json").is_some());
     assert!(problem("https://agent.example/./client.json").is_some());
     assert!(problem("https://user:pw@agent.example/client.json").is_some());
@@ -1296,16 +1427,12 @@ fn a_documents_members_gate_sign_in_but_not_client_authentication() {
             SignIn::Allowed { refresh: false },
         ),
         (
-            serde_json::json!({ "response_types": ["token"] }),
-            SignIn::Invalid("response_types"),
-        ),
-        (
             serde_json::json!({ "response_types": ["code", "token"] }),
-            SignIn::Invalid("response_types"),
+            SignIn::Allowed { refresh: false },
         ),
         (
-            serde_json::json!({ "response_types": [] }),
-            SignIn::Invalid("response_types"),
+            serde_json::json!({ "response_types": "code" }),
+            SignIn::Invalid("response_types is not an array"),
         ),
         (
             serde_json::json!({ "redirect_uris": null }),
@@ -1337,7 +1464,8 @@ fn a_documents_members_gate_sign_in_but_not_client_authentication() {
         ),
     ] {
         let body = with(base.clone(), changes.clone()).to_string();
-        // The token endpoint reads the document whatever these members hold.
+        // The token endpoint reads the document whatever shape these
+        // members have, while each declares a type this server supports.
         let client = document_client(URL, &body, &config);
         let result = client.authorize(Some("http://127.0.0.1:7/callback"));
         match (expected, result) {
@@ -1411,7 +1539,11 @@ fn sign_in_document(url: &str, redirect_uris: &[&str]) -> serde_json::Value {
         "client_id": url,
         "client_name": "Agent",
         "redirect_uris": redirect_uris,
-        "grant_types": ["authorization_code", "refresh_token"],
+        "grant_types": [
+            "authorization_code",
+            "refresh_token",
+            "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        ],
         "token_endpoint_auth_method": "none",
     })
 }

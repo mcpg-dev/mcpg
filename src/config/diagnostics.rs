@@ -86,6 +86,7 @@ pub fn access_posture_warnings(config: &AppConfig) -> Vec<String> {
     let mut warnings = event_rule_warnings(config);
     warnings.extend(registry_name_warning(config));
     let access = &config.governance.access;
+    warnings.extend(protected_resource_warnings(access));
     let Some(ref authz) = access.authorization_server else {
         return warnings;
     };
@@ -212,6 +213,56 @@ pub fn access_posture_warnings(config: &AppConfig) -> Vec<String> {
     warnings
 }
 
+/// Protected resource metadata (RFC 9728) that leaves an OAuth client
+/// without a way to its authorization server, or that asks for a refresh
+/// token the resource does not need.
+fn protected_resource_warnings(access: &super::AccessConfig) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Some(ref rm) = access.resource_metadata else {
+        // Only an OAuth verifier makes a client look for the metadata; a
+        // caller attested by a transport or an identity plugin does not.
+        let oauth_verifier = access.jwks.is_some()
+            || access.oidc_oauth.is_some()
+            || access.authorization_server.is_some();
+        if access.require_authentication && oauth_verifier {
+            warnings.push(
+                "governance.access.require_authentication is true but \
+                 governance.access.resource_metadata is not set: the 401 challenge names no \
+                 resource_metadata and /.well-known/oauth-protected-resource is not served, so \
+                 an OAuth client cannot discover an authorization server. Set \
+                 resource_metadata.resource to the gateway's external MCP URL"
+                    .to_owned(),
+            );
+        }
+        return warnings;
+    };
+    if rm.authorization_servers.is_empty()
+        && crate::transports::http::discovery::derive_authorization_servers(access).is_empty()
+    {
+        warnings.push(
+            "governance.access.resource_metadata lists no authorization_servers, and none is \
+             derived from authorization_server, oidc_oauth or jwks.issuer: the metadata \
+             document publishes an empty list, so an MCP client has no authorization server \
+             to sign in at. List one under resource_metadata.authorization_servers"
+                .to_owned(),
+        );
+    }
+    if rm
+        .scopes_supported
+        .iter()
+        .any(|scope| scope == "offline_access")
+    {
+        warnings.push(
+            "governance.access.resource_metadata.scopes_supported lists `offline_access`: a \
+             refresh token is no requirement of the resource, so the gateway leaves it out of \
+             the metadata document and the 401 challenge scope. Remove it from \
+             scopes_supported; clients ask the authorization server for it"
+                .to_owned(),
+        );
+    }
+    warnings
+}
+
 /// Settings that validate but leave interactive sign-in, or the
 /// federations that use the stored IdP sign-in, working less well than the
 /// operator likely meant. Empty without a `trusted_idps[].login` block.
@@ -306,6 +357,15 @@ fn interactive_login_warnings(
             "governance.access.authorization_server.interactive.store keeps sign-in state in \
              process memory on a single node: every restart signs every user out and drops the \
              stored IdP sign-ins. Remove store to keep them in the default file store"
+                .to_owned(),
+        );
+    }
+    if settings.dynamic_client_registration.enabled {
+        warnings.push(
+            "governance.access.authorization_server.interactive.dynamic_client_registration is \
+             enabled: MCP 2026-07-28 deprecates Dynamic Client Registration (RFC 7591) in favour \
+             of Client ID Metadata Documents. Keep it only for clients that cannot identify with \
+             a metadata document, and enable client_id_metadata_documents for the others"
                 .to_owned(),
         );
     }
@@ -630,6 +690,67 @@ governance:
     #[test]
     fn no_access_posture_warning_without_an_authorization_server() {
         assert!(access_posture_warnings(&config(ANONYMOUS_QUICKSTART)).is_empty());
+    }
+
+    const JWKS_ACCESS: &str = r#"
+governance:
+  access:
+    require_authentication: true
+    jwks:
+      url: https://idp.example.com/.well-known/jwks.json
+      issuer: https://idp.example.com/
+      audience: mcpg
+"#;
+
+    /// Without resource metadata the challenge has no pointer, so an OAuth
+    /// client has no way to its authorization server.
+    #[test]
+    fn required_authentication_without_resource_metadata_warns() {
+        let warnings = access_posture_warnings(&config(JWKS_ACCESS));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("resource_metadata is not set"),
+            "{}",
+            warnings[0]
+        );
+
+        let with_metadata = format!(
+            "{JWKS_ACCESS}    resource_metadata:\n      resource: https://mcp.example.com/mcp\n"
+        );
+        assert!(access_posture_warnings(&config(&with_metadata)).is_empty());
+    }
+
+    /// Resource metadata with nothing to list as its authorization server
+    /// publishes an empty list.
+    #[test]
+    fn resource_metadata_without_an_authorization_server_warns() {
+        let warnings = access_posture_warnings(&config(
+            "governance:\n  access:\n    resource_metadata:\n      resource: \
+             https://mcp.example.com/mcp\n",
+        ));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("lists no authorization_servers"),
+            "{}",
+            warnings[0]
+        );
+    }
+
+    /// `offline_access` in the resource's scopes is called out; the
+    /// gateway leaves it out of what it publishes.
+    #[test]
+    fn offline_access_in_resource_scopes_warns() {
+        let mut cfg = config(EMA_ACCESS);
+        cfg.governance.access.require_authentication = true;
+        cfg.governance
+            .access
+            .resource_metadata
+            .as_mut()
+            .expect("resource_metadata")
+            .scopes_supported = vec!["mcp:tools".to_owned(), "offline_access".to_owned()];
+        let warnings = access_posture_warnings(&cfg);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("`offline_access`"), "{}", warnings[0]);
     }
 
     /// A rule keyed on an event type nobody declared governs nothing, which

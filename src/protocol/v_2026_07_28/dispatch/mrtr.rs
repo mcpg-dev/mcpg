@@ -8,7 +8,9 @@ use crate::protocol::v_2026_07_28::dispatch::support::{
     handler_client_error, handler_internal_error, map_request_state_decode_error,
     stamp_complete_result_type,
 };
+use crate::protocol::v_2026_07_28::wire::meta::LogLevel;
 use crate::runtime::RequestContext;
+use crate::runtime::pipeline_store::PipelineSurface;
 use crate::runtime::shared_services::SharedServices;
 use futures::FutureExt as _;
 use serde_json::Value;
@@ -17,6 +19,12 @@ use serde_json::Value;
 pub(crate) struct MrtrResumption {
     pub(crate) request_state: String,
     pub(crate) input_responses: Value,
+    /// The surface and tool or prompt name the retry calls, which must be
+    /// the request that suspended. `None` when the retry names no request
+    /// (`tasks/update`).
+    pub(crate) retry_of: Option<(PipelineSurface, String)>,
+    /// The retry's `_meta` log level (SEP-2575).
+    pub(crate) request_log_level: Option<LogLevel>,
 }
 
 impl MrtrResumption {
@@ -31,7 +39,32 @@ impl MrtrResumption {
         Some(Self {
             request_state: request_state?.to_owned(),
             input_responses: input_responses?.clone(),
+            retry_of: None,
+            request_log_level: None,
         })
+    }
+
+    /// The resumption as the retry of `surface` request `name`, whose
+    /// `_meta` is `meta`.
+    pub(crate) fn retrying(
+        mut self,
+        surface: PipelineSurface,
+        name: &str,
+        meta: Option<&Value>,
+    ) -> Self {
+        self.retry_of = Some((surface, name.to_owned()));
+        self.request_log_level = crate::runtime::extract_request_log_level(meta).unwrap_or(None);
+        self
+    }
+
+    fn retry(&self) -> crate::runtime::ResumeRetry<'_> {
+        crate::runtime::ResumeRetry {
+            retry_of: self
+                .retry_of
+                .as_ref()
+                .map(|(surface, name)| (*surface, name.as_str())),
+            request_log_level: self.request_log_level,
+        }
     }
 }
 
@@ -223,7 +256,13 @@ pub(crate) async fn dispatch_mrtr_resumption(
             })
             .collect();
         let response = runtime
-            .handle_multi_input_resumption(ctx, request_id, &decoded_pipeline_id, answers)
+            .handle_multi_input_resumption(
+                ctx,
+                request_id,
+                &decoded_pipeline_id,
+                answers,
+                mrtr.retry(),
+            )
             .await;
         spend_request_state_after_resume(codec, &mrtr.request_state, &response).await;
         // A resume that ran the pipeline to completion returns a
@@ -260,6 +299,7 @@ pub(crate) async fn dispatch_mrtr_resumption(
             &correlation_token,
             result,
             error,
+            mrtr.retry(),
         )
         .await;
     spend_request_state_after_resume(codec, &mrtr.request_state, &response).await;
@@ -267,15 +307,16 @@ pub(crate) async fn dispatch_mrtr_resumption(
 }
 
 /// JSON-RPC error codes a resume can return WITHOUT having advanced the
-/// pipeline: the pending request was already gone (`-32600`), the pipeline
-/// state had expired/completed (`-32001`), or a transient KV read failed
-/// (`-32603`). On these the resume committed nothing, so the inline
-/// `requestState` blob must stay un-spent — a legitimate retry has to be able
-/// to re-present it.
+/// pipeline: the pending request was already gone (`-32600`), the retry
+/// named another request or answered outside the requested schema
+/// (`-32602`), the pipeline state had expired/completed (`-32001`), or a
+/// transient KV read failed (`-32603`). On these the resume committed
+/// nothing, so the inline `requestState` blob must stay un-spent — a
+/// legitimate retry has to be able to re-present it.
 pub(crate) fn resume_did_not_commit(response: &ProtocolHttpResponse) -> bool {
     match &response.response {
         ProtocolResponse::JsonRpcError(err) => {
-            matches!(err.error.code, -32600 | -32001 | -32603)
+            matches!(err.error.code, -32600 | -32602 | -32001 | -32603)
         }
         _ => false,
     }

@@ -98,7 +98,14 @@ pub(crate) async fn dispatch_prompts_get(
     if let Some(resumption) = MrtrResumption::from_params(
         params.request_state.as_deref(),
         params.input_responses.as_ref(),
-    ) {
+    )
+    .map(|r| {
+        r.retrying(
+            crate::runtime::pipeline_store::PipelineSurface::Prompt,
+            &params.name,
+            params.meta.as_ref(),
+        )
+    }) {
         return dispatch_mrtr_resumption(ctx, runtime, services, request_id, resumption).await;
     }
 

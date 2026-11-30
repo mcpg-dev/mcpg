@@ -151,7 +151,14 @@ pub(crate) async fn dispatch_tools_call(
     if let Some(resumption) = MrtrResumption::from_params(
         params.request_state.as_deref(),
         params.input_responses.as_ref(),
-    ) {
+    )
+    .map(|r| {
+        r.retrying(
+            crate::runtime::pipeline_store::PipelineSurface::Tool,
+            &params.name,
+            params.meta.as_ref(),
+        )
+    }) {
         // A retry is the original `tools/call` again, so its headers must
         // mirror its arguments as on the first call.
         if let Some(refused) = runtime.tools_call_param_header_mismatch(

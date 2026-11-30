@@ -7,7 +7,7 @@ use crate::protocol::v_2026_07_28::dispatch::mrtr::{
     MrtrResumption, dispatch_mrtr_resumption, resume_did_not_commit,
 };
 use crate::protocol::v_2026_07_28::dispatch::support::{
-    handler_internal_error, serialize_jsonrpc_success,
+    handler_client_error, handler_internal_error, serialize_jsonrpc_success,
 };
 use crate::protocol::v_2026_07_28::extensions::tasks::wire::{
     TASKS_CAPABILITY_REQUIRED_MESSAGE, Task as WireTask, TaskStatus as WireTaskStatus,
@@ -107,6 +107,15 @@ pub(crate) async fn dispatch_tasks_extension(
                         "tasks/cancel",
                     )
                 }
+                // A finished task keeps its terminal status; the cancel is
+                // still acknowledged, since the work finished first.
+                Err(crate::runtime::task_store::TaskStoreError::AlreadyTerminal) => {
+                    serialize_jsonrpc_success(
+                        request_id,
+                        &CancelTaskResult::default(),
+                        "tasks/cancel",
+                    )
+                }
                 Err(error) => task_store_error_to_response(error, Some(request_id), "tasks/cancel"),
             }
         }
@@ -155,6 +164,17 @@ pub(crate) async fn dispatch_tasks_update(
         }
     };
 
+    // Malformed answers are the caller's error, not the task's: refuse them
+    // before the resume so the task stays `input_required`.
+    if let Err(message) = validate_input_responses(&params.input_responses) {
+        return handler_client_error(
+            Some(request_id),
+            400,
+            crate::protocol::shared::error::INVALID_PARAMS_CODE,
+            &message,
+        );
+    }
+
     // Route the answers through the exact MRTR resume codec (no
     // duplicated resume machinery). A new internal request id is used
     // for the resumption; the resumed outcome is folded back onto the
@@ -162,6 +182,8 @@ pub(crate) async fn dispatch_tasks_update(
     let resume = MrtrResumption {
         request_state,
         input_responses: params.input_responses.clone(),
+        retry_of: None,
+        request_log_level: None,
     };
     let resume_response =
         dispatch_mrtr_resumption(ctx, runtime, services, request_id.clone(), resume).await;
@@ -176,6 +198,18 @@ pub(crate) async fn dispatch_tasks_update(
     );
 
     serialize_jsonrpc_success(request_id, &UpdateTaskResult::default(), "tasks/update")
+}
+
+/// Check `inputResponses` the way the MRTR resume parses it: a JSON object
+/// with at least one well-formed entry.
+fn validate_input_responses(input_responses: &Value) -> Result<(), String> {
+    let responses =
+        crate::protocol::v_2026_07_28::wire::mrtr::InputResponses::from_value(input_responses)
+            .map_err(|error| format!("invalid inputResponses: {error}"))?;
+    if responses.entries.is_empty() {
+        return Err("tasks/update requires at least one inputResponses entry".to_owned());
+    }
+    Ok(())
 }
 
 /// Translate the `ProtocolHttpResponse` an MRTR resume produced into
@@ -241,7 +275,7 @@ pub(crate) fn fold_resume_outcome_onto_task(
 /// Project the stored task metadata into the SEP-2663 `Task` shape:
 /// status, timestamps and `ttlMs` / `pollIntervalMs`, with no terminal
 /// body and no outstanding requests. The `resultType:"task"` answer of a
-/// `tools/call` and the `notifications/tasks` status ping carry this.
+/// `tools/call` carries this.
 pub(crate) fn wire_task(task: &crate::protocol::Task) -> WireTask {
     let status = match task.status {
         crate::protocol::TaskStatus::Working => WireTaskStatus::Working,
@@ -266,7 +300,7 @@ pub(crate) fn wire_task(task: &crate::protocol::Task) -> WireTask {
 }
 
 /// Project a stored `TaskRecord` into the SEP-2663 `Task` shape
-/// `tasks/get` returns: [`wire_task`], plus the terminal `result`/`error`
+/// `tasks/get` and `notifications/tasks` carry: [`wire_task`], plus the terminal `result`/`error`
 /// from the `TerminalEnvelope`, and the outstanding `inputRequests` +
 /// `requestState` for an `input_required` task.
 pub(crate) fn task_record_to_wire_task(

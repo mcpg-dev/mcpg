@@ -505,7 +505,7 @@ fn validate_rejects_invalid_health_path() {
                 aauth_resource_metadata: None,
                 revalidate_mutated_tool_arguments: false,
                 access_log: true,
-                enforce_request_meta: false,
+                enforce_request_meta: true,
                 scrub_process_env_after_boot: false,
                 max_sessions_per_tenant: 0,
                 extra_resource_uri_schemes: Vec::new(),
@@ -736,7 +736,7 @@ fn validate_rejects_invalid_mcp_path() {
                 aauth_resource_metadata: None,
                 revalidate_mutated_tool_arguments: false,
                 access_log: true,
-                enforce_request_meta: false,
+                enforce_request_meta: true,
                 scrub_process_env_after_boot: false,
                 max_sessions_per_tenant: 0,
                 extra_resource_uri_schemes: Vec::new(),
@@ -788,7 +788,7 @@ fn validate_rejects_empty_allowed_origin() {
                 aauth_resource_metadata: None,
                 revalidate_mutated_tool_arguments: false,
                 access_log: true,
-                enforce_request_meta: false,
+                enforce_request_meta: true,
                 scrub_process_env_after_boot: false,
                 max_sessions_per_tenant: 0,
                 extra_resource_uri_schemes: Vec::new(),
@@ -840,7 +840,7 @@ fn validate_rejects_zero_session_idle_timeout() {
                 aauth_resource_metadata: None,
                 revalidate_mutated_tool_arguments: false,
                 access_log: true,
-                enforce_request_meta: false,
+                enforce_request_meta: true,
                 scrub_process_env_after_boot: false,
                 max_sessions_per_tenant: 0,
                 extra_resource_uri_schemes: Vec::new(),
@@ -3496,7 +3496,7 @@ fn pipeline_step_is_suspending_classification() {
     let sampling = PipelineStepConfig::Sampling(PipelineSamplingStepConfig {
         id: "s".to_owned(),
         messages: vec![SamplingMessageConfig {
-            role: "user".to_owned(),
+            role: crate::protocol::SamplingRole::User,
             content: "hi".to_owned(),
         }],
         max_tokens: 100,
@@ -4971,6 +4971,78 @@ backend:
         }
         _ => panic!("expected PluginTransform step"),
     }
+}
+
+/// A config whose one tool is `tool` (YAML under `mcp.capabilities.tools`).
+fn validate_single_tool(tool: &str) -> anyhow::Result<()> {
+    let indented: String = tool
+        .lines()
+        .map(|l| format!("      {l}\n"))
+        .collect::<String>();
+    let yaml = format!("mcp:\n  capabilities:\n    tools:\n{indented}");
+    AppConfig::load_from_yaml_str(&yaml)?.validate()
+}
+
+/// Config load refuses the input-gathering steps the MCP 2026-07-28 wire
+/// refuses: a form without `requested_schema`, a URL mode without an
+/// http(s) `url`, a schema outside `PrimitiveSchemaDefinition`, a gather
+/// elicitation without a schema, and a sampling tool that is not an MCP
+/// `Tool`. A tool `input_schema` of a type other than `object` and a
+/// binding icon with a bad theme are refused too.
+#[test]
+fn input_gathering_steps_are_checked_at_config_load() {
+    let pipeline = |step: &str| {
+        let step: String = step.lines().map(|l| format!("      {l}\n")).collect();
+        format!(
+            "- name: t.pipe\n  description: d\n  backend:\n    kind: pipeline\n    steps:\n{step}"
+        )
+    };
+    let ok_form = "- kind: elicitation\n  id: e\n  message: m\n  requested_schema:\n    type: object\n    properties:\n      ok: { type: boolean, default: true }\n";
+    validate_single_tool(&pipeline(ok_form)).expect("a valid form step loads");
+    let ok_url = "- kind: elicitation\n  id: e\n  mode: url\n  message: m\n  url: https://example.com/flow\n";
+    validate_single_tool(&pipeline(ok_url)).expect("a valid url step loads");
+
+    for (step, needle) in [
+        (
+            "- kind: elicitation\n  id: e\n  message: m\n",
+            "requested_schema",
+        ),
+        (
+            "- kind: elicitation\n  id: e\n  mode: url\n  message: m\n",
+            "needs `url`",
+        ),
+        (
+            "- kind: elicitation\n  id: e\n  mode: url\n  message: m\n  url: \"javascript:alert(1)\"\n",
+            "http(s)",
+        ),
+        (
+            "- kind: elicitation\n  id: e\n  message: m\n  requested_schema:\n    type: object\n    properties:\n      c: { type: string, enum: [a, b], default: z }\n",
+            "default",
+        ),
+        (
+            "- kind: gather\n  id: g\n  inputs:\n    - kind: elicitation\n      correlation_token: t\n      message: m\n",
+            "requested_schema",
+        ),
+        (
+            "- kind: sampling\n  id: s\n  messages: [{ role: user, content: hi }]\n  tools: [{ name: calc }]\n",
+            "inputSchema",
+        ),
+    ] {
+        let err = validate_single_tool(&pipeline(step)).unwrap_err();
+        assert!(format!("{err:#}").contains(needle), "{step}: {err:#}");
+    }
+
+    let role = "- kind: sampling\n  id: s\n  messages: [{ role: system, content: hi }]\n";
+    assert!(validate_single_tool(&pipeline(role)).is_err());
+    let choice = "- kind: sampling\n  id: s\n  messages: [{ role: user, content: hi }]\n  tool_choice: auto\n";
+    assert!(validate_single_tool(&pipeline(choice)).is_err());
+
+    let array_input = "- name: t.arr\n  description: d\n  input_schema: { type: array }\n  backend: { kind: mock, response: {} }\n";
+    let err = validate_single_tool(array_input).unwrap_err();
+    assert!(format!("{err:#}").contains("must be \"object\""), "{err:#}");
+    let bad_theme = "- name: t.icon\n  description: d\n  icons: [{ src: \"https://x.example/i.png\", theme: blue }]\n  backend: { kind: mock, response: {} }\n";
+    let err = validate_single_tool(bad_theme).unwrap_err();
+    assert!(format!("{err:#}").contains("theme"), "{err:#}");
 }
 
 // ---- cloud: block (mcpg.cloud managed-fleet identity) ----

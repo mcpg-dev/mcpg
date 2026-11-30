@@ -816,7 +816,7 @@ For a `tools/call` that emitted `notifications/progress` or
 ```
 ProtocolHttpResponse (200, resultType "complete")
 │
-├─ take_pending_deliveries(session_id) — the notifications the call
+├─ take_pending_deliveries(session_id, request_id) — the notifications the call
 │  stored during execution; empty ⇒ inline JSON instead
 │
 ├─ map the notifications, then the response, to SSE events

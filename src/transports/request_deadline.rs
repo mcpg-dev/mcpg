@@ -7,11 +7,13 @@
 //! deadline still gives the request its result. Once no call holds it, the
 //! first wait of an expired request ends it with the `408`.
 //!
-//! A request whose backend call has begun is not cancelled when it is
-//! dropped (its client goes away, or it times out after the call): its
-//! handler finishes on a task of its own, so the call's idempotency record,
-//! audit event, usage charge and session clean-up complete, and the quota
-//! permit and the plugin stay held until the call returns.
+//! A request dropped before it is answered (its client goes away, or it
+//! times out) fires its cancellation token ([`request_cancellation`]), so
+//! the work that watches it stops at its next check. A request whose backend
+//! call has begun is not dropped outright: its handler finishes on a task of
+//! its own, so the call's idempotency record, audit event, usage charge and
+//! session clean-up complete, and the quota permit and the plugin stay held
+//! until the call returns.
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -24,6 +26,7 @@ use std::time::Duration;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::Response;
+use tokio_util::sync::CancellationToken;
 
 tokio::task_local! {
     static CALLS: BackendCalls;
@@ -39,6 +42,8 @@ pub(crate) struct BackendCalls(Arc<CallState>);
 struct CallState {
     in_flight: AtomicUsize,
     begun: AtomicBool,
+    /// Fired when the request is dropped unanswered.
+    cancelled: CancellationToken,
 }
 
 impl BackendCalls {
@@ -66,6 +71,66 @@ pub(crate) fn begin_backend_call() -> Option<BackendCall> {
             BackendCall(calls.clone())
         })
         .ok()
+}
+
+/// The token the HTTP request this task serves fires when it is dropped
+/// unanswered. `None` outside an HTTP request.
+pub(crate) fn request_cancellation() -> Option<CancellationToken> {
+    CALLS.try_with(|calls| calls.0.cancelled.clone()).ok()
+}
+
+/// Runs `fut` on a task of its own, in the scope of the backend calls of the
+/// HTTP request this task serves, and waits for it. A blocking backend call
+/// in `fut` then leaves this task free to see the request dropped, which
+/// fires [`request_cancellation`] while the call still runs. Dropped before
+/// `fut` completes, the wait aborts `fut` unless a backend call has begun.
+pub(crate) async fn on_own_task<F>(fut: F) -> F::Output
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    use tracing::Instrument as _;
+    let calls = CALLS.try_with(Clone::clone).ok();
+    let mut fut = Box::pin(fut.in_current_span());
+    let scope = calls.clone();
+    let task = tokio::spawn(std::future::poll_fn(move |cx| match &scope {
+        Some(calls) => calls.in_scope(|| fut.as_mut().poll(cx)),
+        None => fut.as_mut().poll(cx),
+    }));
+    let mut wait = AbortUnlessBegun {
+        task: Some(task),
+        calls,
+    };
+    let joined = wait
+        .task
+        .as_mut()
+        .expect("the task is held until it joins")
+        .await;
+    wait.task = None;
+    match joined {
+        Ok(output) => output,
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(error) => panic!("request task ended without its output: {error}"),
+        },
+    }
+}
+
+/// The task [`on_own_task`] waits for, aborted if the wait is dropped before
+/// the request's first backend call.
+struct AbortUnlessBegun<T> {
+    task: Option<tokio::task::JoinHandle<T>>,
+    calls: Option<BackendCalls>,
+}
+
+impl<T> Drop for AbortUnlessBegun<T> {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take()
+            && !self.calls.as_ref().is_some_and(BackendCalls::begun)
+        {
+            task.abort();
+        }
+    }
 }
 
 /// A backend call in flight; see [`begin_backend_call`].
@@ -127,6 +192,9 @@ where
     F::Output: Send + 'static,
 {
     fn drop(&mut self) {
+        if self.fut.is_some() {
+            self.calls.0.cancelled.cancel();
+        }
         if self.calls.begun()
             && let Some(mut fut) = self.fut.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()

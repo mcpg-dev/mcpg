@@ -48,6 +48,8 @@ pub enum SurfaceDecodeError {
     EmptyResponse,
     /// Backend response is present but does not match the surface contract.
     MalformedResponse { reason: String },
+    /// The backend says the resource `uri` does not exist (SEP-2164).
+    ResourceNotFound { uri: String },
 }
 
 impl std::fmt::Display for SurfaceDecodeError {
@@ -63,6 +65,7 @@ impl std::fmt::Display for SurfaceDecodeError {
                     "backend response is not a valid surface envelope: {reason}"
                 )
             }
+            SurfaceDecodeError::ResourceNotFound { uri } => write!(f, "resource not found: {uri}"),
         }
     }
 }

@@ -157,14 +157,19 @@ impl GatewayRuntime {
     /// subscriber only fires the token for a matching requester (see
     /// [`Self::spawn_cancellation_subscriber`]). Callers must call
     /// [`Self::unregister_cancellation_token`] when the operation finishes
-    /// (success or failure) to avoid leaking entries.
+    /// (success or failure) to avoid leaking entries. With a `parent`, the
+    /// token is its child, so it also fires when the parent does.
     pub fn register_cancellation_token(
         &self,
         target_id: &str,
         owner_session: Option<&str>,
         owner_principal: Option<&str>,
+        parent: Option<&tokio_util::sync::CancellationToken>,
     ) -> tokio_util::sync::CancellationToken {
-        let token = tokio_util::sync::CancellationToken::new();
+        let token = parent.map_or_else(
+            tokio_util::sync::CancellationToken::new,
+            tokio_util::sync::CancellationToken::child_token,
+        );
         self.cancellation_tokens.insert(
             target_id.to_owned(),
             RegisteredCancellation {
@@ -178,6 +183,17 @@ impl GatewayRuntime {
 
     pub fn unregister_cancellation_token(&self, target_id: &str) {
         self.cancellation_tokens.remove(target_id);
+    }
+
+    /// The tokens of the requests and tasks in flight now.
+    #[cfg(test)]
+    pub(crate) fn registered_cancellation_tokens(
+        &self,
+    ) -> Vec<tokio_util::sync::CancellationToken> {
+        self.cancellation_tokens
+            .iter()
+            .map(|entry| entry.value().token.clone())
+            .collect()
     }
 
     /// Spawn a background task that subscribes to the cancellation bus and

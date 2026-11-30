@@ -1814,7 +1814,7 @@ fn federated_resource_read_preserves_ui_meta() {
             }
         }]
     });
-    let result = super::federated_resource_read_result(upstream);
+    let result = super::federated_resource_read_result(upstream).expect("a read result");
     let v = serde_json::to_value(&result).expect("serialize read result");
     let content = &v["contents"][0];
     // mimeType preserved byte-exact (the `;profile=mcp-app` parameter

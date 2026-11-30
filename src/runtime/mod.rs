@@ -60,6 +60,7 @@ pub mod watch_engine;
 #[cfg(test)]
 mod watch_fleet_tests;
 pub mod watch_shards;
+pub(crate) use delivery::ResumeRetry;
 pub use types::*;
 pub(crate) use util::*;
 
@@ -386,6 +387,11 @@ pub struct RequestContext {
     /// where no routing headers exist.
     #[serde(skip)]
     pub(crate) param_headers: Option<Arc<Vec<(String, String)>>>,
+    /// Fired when the HTTP request is dropped unanswered: its client went
+    /// away, or its deadline passed. `None` on stdio, where
+    /// `notifications/cancelled` is the only cancellation signal.
+    #[serde(skip)]
+    pub(crate) disconnected: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl RequestContext {
@@ -415,6 +421,7 @@ impl RequestContext {
             client_ip: None,
             client: None,
             param_headers: None,
+            disconnected: None,
         }
     }
 
@@ -891,9 +898,21 @@ impl GatewayRuntime {
                 None,
             );
         };
-        crate::protocol::Handler
+        let response = crate::protocol::Handler
             .dispatch(context, self, message, services.as_ref())
-            .await
+            .await;
+        crate::protocol::v_2026_07_28::dispatch::support::stamp_server_info(response, || {
+            serde_json::json!({
+                "name": services
+                    .config_snapshot
+                    .mcp
+                    .server_info
+                    .name
+                    .as_deref()
+                    .unwrap_or("mcpg"),
+                "version": env!("CARGO_PKG_VERSION"),
+            })
+        })
     }
 }
 

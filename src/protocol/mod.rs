@@ -34,7 +34,7 @@ pub use mcpg_mcp_wire::{
     ProtocolResponse, ResourceContents, ResourceReadParams, ResourceReadResult, ResourceTemplate,
     ResourceTextContents, ResourceUpdatedNotification, ResourceUpdatedParams,
     SUPPORTED_PROTOCOL_VERSION, SamplingCreateMessageParams, SamplingIncludeContext,
-    SamplingMessage, SamplingMessageContent, ServerJsonRpcRequest, Task, TaskStatus,
-    ToolCallParams, ToolCallResult, ToolContent, UNSUPPORTED_PROTOCOL_VERSION_CODE,
-    parse_client_message,
+    SamplingMessage, SamplingMessageContent, SamplingRole, SamplingToolChoice,
+    SamplingToolChoiceMode, ServerJsonRpcRequest, Task, TaskStatus, ToolCallParams, ToolCallResult,
+    ToolContent, UNSUPPORTED_PROTOCOL_VERSION_CODE, parse_client_message, sampling_tool_problem,
 };

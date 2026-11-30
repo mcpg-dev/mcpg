@@ -1411,6 +1411,7 @@ fn a_public_client_document_names_the_gateway_and_its_callback() {
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
             "token_endpoint_auth_method": "none",
+            "token_endpoint_auth_methods_supported": ["none"],
         })
     );
     let named = login

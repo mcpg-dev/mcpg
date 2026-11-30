@@ -478,9 +478,8 @@ pub(super) fn format_request_headers(
     }
     // Inject W3C trace context headers for distributed tracing
     if let Some(tc) = trace_context {
-        lines.push(format!("traceparent: {}\r\n", tc.child_traceparent()));
-        if let Some(ref ts) = tc.tracestate {
-            lines.push(format!("tracestate: {}\r\n", ts));
+        for (name, value) in tc.propagation_headers() {
+            lines.push(format!("{name}: {value}\r\n"));
         }
     }
     lines.concat()
