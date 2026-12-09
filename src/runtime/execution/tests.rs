@@ -733,6 +733,7 @@ fn pipeline_binding(name: &str, steps: Vec<PipelineStepConfig>) -> BackendConfig
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 5000,
+                task_creation: Default::default(),
                 steps,
             },
         ),
@@ -1126,6 +1127,7 @@ fn pipeline_timeout_aborts_execution() {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 1, // 1ms timeout — will be exceeded
+                task_creation: Default::default(),
                 steps: vec![
                     PipelineStepConfig::backend_from_typed(
                         "slow".to_owned(),

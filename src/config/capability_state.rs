@@ -130,8 +130,9 @@ pub struct TasksConfig {
     #[serde(default = "TasksConfig::default_reaper_interval_ms")]
     pub reaper_interval_ms: u64,
 
-    /// Maximum concurrent tasks one task owner holds (the principal, or
-    /// the session row of an anonymous caller). Creation above this quota
+    /// Maximum concurrent tasks one task owner holds (the principal; the
+    /// address of an anonymous HTTP caller; else the session row of an
+    /// anonymous caller). Creation above this quota
     /// is rejected with JSON-RPC `-32603 Internal error` rather than
     /// silently succeeding. `0` disables the quota.
     #[serde(default = "TasksConfig::default_max_tasks_per_session")]

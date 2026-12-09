@@ -31,6 +31,24 @@ pub(crate) fn client_declared_tasks_extension(ctx: &RequestContext) -> bool {
     })
 }
 
+/// The `-32021` Missing Required Client Capability refusal of a request
+/// the gateway serves only as a task, to a client that did not declare
+/// `io.modelcontextprotocol/tasks`.
+pub(crate) fn tasks_extension_required(id: Option<Value>) -> ProtocolHttpResponse {
+    ProtocolHttpResponse {
+        http_status: 400,
+        response: ProtocolResponse::JsonRpcError(JsonRpcError {
+            jsonrpc: JSONRPC_VERSION,
+            id,
+            error: JsonRpcErrorBody {
+                code: crate::protocol::MISSING_REQUIRED_CLIENT_CAPABILITY_CODE,
+                message: TASKS_CAPABILITY_REQUIRED_MESSAGE.to_owned(),
+                data: Some(required_capabilities_data()),
+            },
+        }),
+    }
+}
+
 /// Dispatch one of the three bare SEP-2663 tasks methods
 /// (`tasks/get` / `tasks/update` / `tasks/cancel`).
 ///
@@ -54,18 +72,7 @@ pub(crate) async fn dispatch_tasks_extension(
     use crate::protocol::v_2026_07_28::wire::operations::TasksExtensionOperation;
 
     if !client_declared_tasks_extension(ctx) {
-        return ProtocolHttpResponse {
-            http_status: 400,
-            response: ProtocolResponse::JsonRpcError(JsonRpcError {
-                jsonrpc: JSONRPC_VERSION,
-                id: op.request_id_owned(),
-                error: JsonRpcErrorBody {
-                    code: crate::protocol::MISSING_REQUIRED_CLIENT_CAPABILITY_CODE,
-                    message: TASKS_CAPABILITY_REQUIRED_MESSAGE.to_owned(),
-                    data: Some(required_capabilities_data()),
-                },
-            }),
-        };
+        return tasks_extension_required(op.request_id_owned());
     }
 
     let task_store = runtime.task_store();
@@ -147,21 +154,17 @@ pub(crate) async fn dispatch_tasks_update(
 
     // Ownership + existence check, and recover the MRTR resume handle
     // recorded at suspension time.
-    let request_state = match task_store.task_request_state(&params.task_id, owner_key) {
-        Ok(Some(state)) => state,
-        Ok(None) => {
-            // The task exists and is owned but is not awaiting input.
-            // Spec: ignore inputResponses for a task with no
-            // outstanding requests; ack empty.
-            return serialize_jsonrpc_success(
-                request_id,
-                &UpdateTaskResult::default(),
-                "tasks/update",
-            );
-        }
+    let record = match task_store.get_task(&params.task_id, owner_key) {
+        Ok(record) => record,
         Err(error) => {
             return task_store_error_to_response(error, Some(request_id), "tasks/update");
         }
+    };
+    let Some(request_state) = record.request_state.clone() else {
+        // The task exists and is owned but is not awaiting input.
+        // Spec: ignore inputResponses for a task with no
+        // outstanding requests; ack empty.
+        return serialize_jsonrpc_success(request_id, &UpdateTaskResult::default(), "tasks/update");
     };
 
     // Malformed answers are the caller's error, not the task's: refuse them
@@ -175,13 +178,29 @@ pub(crate) async fn dispatch_tasks_update(
         );
     }
 
+    // Answers to some of the outstanding requests are held on the task,
+    // which stays `input_required` for the others; the pipeline resumes
+    // once every request has its answer.
+    let input_responses =
+        merge_input_responses(record.input_responses.as_ref(), &params.input_responses);
+    if let Some(remaining) =
+        remaining_input_requests(record.input_requests.as_ref(), &input_responses)
+    {
+        if let Err(error) =
+            task_store.hold_input_responses(&params.task_id, owner_key, input_responses, remaining)
+        {
+            return task_store_error_to_response(error, Some(request_id), "tasks/update");
+        }
+        return serialize_jsonrpc_success(request_id, &UpdateTaskResult::default(), "tasks/update");
+    }
+
     // Route the answers through the exact MRTR resume codec (no
     // duplicated resume machinery). A new internal request id is used
     // for the resumption; the resumed outcome is folded back onto the
     // task, and the client gets the empty `tasks/update` ack.
     let resume = MrtrResumption {
         request_state,
-        input_responses: params.input_responses.clone(),
+        input_responses,
         retry_of: None,
     };
     let resume_response =
@@ -197,6 +216,77 @@ pub(crate) async fn dispatch_tasks_update(
     );
 
     serialize_jsonrpc_success(request_id, &UpdateTaskResult::default(), "tasks/update")
+}
+
+/// Resume the MRTR retry of a `tools/call` whose pipeline creates its task
+/// when its first input is answered (`task_creation: after_first_input`),
+/// and answer with that task. As on `tasks/update`, the resume runs before
+/// the answer, and its outcome is the task's state: terminal, or
+/// `input_required` for the next input. A resume that fails answers its
+/// error and creates no task.
+pub(crate) async fn resume_into_task(
+    ctx: &RequestContext,
+    runtime: &GatewayRuntime,
+    services: &SharedServices,
+    request_id: Value,
+    tool_name: &str,
+    resumption: MrtrResumption,
+) -> ProtocolHttpResponse {
+    use crate::protocol::v_2026_07_28::extensions::tasks::wire::CreateTaskResult;
+
+    let Some(owner_key) = ctx.task_owner_key() else {
+        return handler_internal_error(
+            Some(request_id),
+            "a task needs a bound principal or session",
+        );
+    };
+    let response =
+        dispatch_mrtr_resumption(ctx, runtime, services, request_id.clone(), resumption).await;
+    if matches!(response.response, ProtocolResponse::JsonRpcError(_)) {
+        return response;
+    }
+    let task_store = runtime.task_store();
+    let record = match task_store.create_task(&owner_key, request_id.clone(), tool_name) {
+        Ok(record) => record,
+        Err(error) => return task_store_error_to_response(error, Some(request_id), "tools/call"),
+    };
+    let task_id = record.task.task_id.clone();
+    fold_resume_outcome_onto_task(task_store.as_ref(), &task_id, &owner_key, &response);
+    let task = task_store
+        .get_task(&task_id, &owner_key)
+        .map_or(record.task, |folded| folded.task);
+    serialize_jsonrpc_success(
+        request_id,
+        &CreateTaskResult::new(wire_task(&task)),
+        "tools/call",
+    )
+}
+
+/// The `held` answers with the `new` ones added; a new answer replaces a
+/// held answer to the same request.
+fn merge_input_responses(held: Option<&Value>, new: &Value) -> Value {
+    let mut merged = held.and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(new) = new.as_object() {
+        for (token, answer) in new {
+            merged.insert(token.clone(), answer.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
+/// The outstanding requests `responses` leaves without an answer, when it
+/// answers some but not all of them. `None` when it answers all of them,
+/// or none: the resume then takes the answers as they are.
+fn remaining_input_requests(outstanding: Option<&Value>, responses: &Value) -> Option<Value> {
+    let outstanding = outstanding?.as_object()?;
+    let answered = responses.as_object()?;
+    let remaining: serde_json::Map<String, Value> = outstanding
+        .iter()
+        .filter(|(token, _)| !answered.contains_key(*token))
+        .map(|(token, request)| (token.clone(), request.clone()))
+        .collect();
+    (!remaining.is_empty() && remaining.len() < outstanding.len())
+        .then_some(Value::Object(remaining))
 }
 
 /// Check `inputResponses` the way the MRTR resume parses it: a JSON object
@@ -386,5 +476,39 @@ pub(crate) fn task_store_error_to_response(
                 data: None,
             },
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_answer_to_some_requests_leaves_the_others_outstanding() {
+        let outstanding = json!({ "first": { "method": "elicitation/create" },
+                                  "second": { "method": "elicitation/create" } });
+        let first = json!({ "first": { "action": "accept" } });
+        assert_eq!(
+            remaining_input_requests(Some(&outstanding), &first),
+            Some(json!({ "second": { "method": "elicitation/create" } }))
+        );
+
+        let held_then_second =
+            merge_input_responses(Some(&first), &json!({ "second": { "action": "decline" } }));
+        assert_eq!(
+            held_then_second,
+            json!({ "first": { "action": "accept" }, "second": { "action": "decline" } })
+        );
+        assert_eq!(
+            remaining_input_requests(Some(&outstanding), &held_then_second),
+            None
+        );
+        // An answer that names no outstanding request goes to the resume,
+        // which refuses it.
+        assert_eq!(
+            remaining_input_requests(Some(&outstanding), &json!({ "other": {} })),
+            None
+        );
     }
 }

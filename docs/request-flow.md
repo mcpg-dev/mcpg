@@ -272,9 +272,10 @@ row is created; a refused row answers HTTP 503 and increments
 `mcpg_tenant_session_quota_rejected_total`. When a row ends (idle
 expiry, admin terminate), every replica releases the listen streams,
 leases and admission it held, and the unfinished tasks the row owns are
-cancelled. A row owns only the tasks of an anonymous or stdio caller: an
-identified caller's tasks belong to its principal and run until they
-finish or reach their TTL.
+cancelled. A row owns only the tasks of an anonymous caller that has no
+address (stdio): an identified caller's tasks belong to its principal, an
+anonymous HTTP caller's tasks belong to its address, and both run until
+they finish or reach their TTL.
 
 > **Multi-instance note.** In a clustered deployment the session store is
 > always a shared backend (`NatsKV` or `Redis`) so any instance can load
@@ -350,7 +351,10 @@ are the primary extension seams.
  │  ③ Task-Support Policy Check                         BUILTIN │
  │  capability_registry.tool_task_support(&name)                 │
  │  • Optional / Required + client declared the tasks extension  │
- │    → run as a task (resultType "task")                         │
+ │    → run as a task (resultType "task"); a pipeline with        │
+ │    task_creation: after_first_input becomes a task on the     │
+ │    retry that answers its first input request                 │
+ │  • Required, extension not declared → JSON-RPC -32021          │
  │  • otherwise → run synchronously                               │
  │  Entity: CapabilityRegistry → TaskSupport                     │
  └──────────────────────────┬───────────────────────────────────┘

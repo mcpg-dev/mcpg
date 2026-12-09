@@ -191,6 +191,10 @@ pub enum RequestTrustLevel {
     Verified,
 }
 
+/// The prefix of the task owner key of an anonymous HTTP caller; the
+/// caller's address follows it.
+pub(crate) const ANONYMOUS_TASK_OWNER_PREFIX: &str = "anonymous_ip::";
+
 impl RequestIdentity {
     /// Short string label for metrics and structured logging.
     pub fn label(&self) -> &str {
@@ -281,7 +285,8 @@ impl RequestIdentity {
     }
 
     /// True when `owner_key` is a key [`Self::synthetic_principal_key`]
-    /// returns, not the session id that owns an anonymous caller's task.
+    /// returns, not the address or session id that owns an anonymous
+    /// caller's task.
     pub(crate) fn is_principal_key(owner_key: &str) -> bool {
         owner_key.starts_with("verified::") || owner_key.starts_with("header_asserted::")
     }
@@ -498,12 +503,22 @@ impl RequestContext {
 
     /// Owner key for task authorization (SEP-2663). Binds a task to the
     /// request **principal**, so a task created on one cluster replica
-    /// is pollable from another. Falls back to the session id for an
-    /// anonymous caller, which presents no stable principal.
+    /// is pollable from another.
+    ///
+    /// An anonymous HTTP caller has no principal and a session that lives
+    /// for one request, so its task is bound to its address: the task id
+    /// (a random UUID) is the bearer of the task, and a different address
+    /// cannot use it. Any other anonymous caller binds to its session.
     pub fn task_owner_key(&self) -> Option<String> {
-        self.identity
-            .synthetic_principal_key()
-            .or_else(|| self.session_id.clone())
+        if let Some(principal) = self.identity.synthetic_principal_key() {
+            return Some(principal);
+        }
+        match self.client_ip {
+            Some(ip) if self.session_ephemeral => {
+                Some(format!("{ANONYMOUS_TASK_OWNER_PREFIX}{ip}"))
+            }
+            _ => self.session_id.clone(),
+        }
     }
 
     /// Build an expression context from this request context and tool call

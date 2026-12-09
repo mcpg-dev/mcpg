@@ -190,8 +190,10 @@ The TTL comes from the store's `retention_policy()`
 
 The `session_id` a task is keyed on is the caller's task-owner key: the
 principal for an identified caller, so every replica answers `tasks/get`
-for the same principal, and the session row for an anonymous or stdio
-caller.
+for the same principal; the address (`anonymous_ip::<ip>`) for an
+anonymous HTTP caller, whose session lasts one request, so the task id is
+the bearer of the task from that address; and the session row for an
+anonymous stdio caller.
 Every accessor enforces that only the owner can query, update or cancel a
 task. Cross-owner access returns `TaskStoreError::Forbidden`.
 

@@ -9002,7 +9002,7 @@
         },
         "max_tasks_per_session": {
           "default": 256,
-          "description": "Maximum concurrent tasks one task owner holds (the principal, or the session row of an anonymous caller). Creation above this quota is rejected with JSON-RPC `-32603 Internal error` rather than silently succeeding. `0` disables the quota.",
+          "description": "Maximum concurrent tasks one task owner holds (the principal; the address of an anonymous HTTP caller; else the session row of an anonymous caller). Creation above this quota is rejected with JSON-RPC `-32603 Internal error` rather than silently succeeding. `0` disables the quota.",
           "format": "uint",
           "minimum": 0,
           "type": "integer"

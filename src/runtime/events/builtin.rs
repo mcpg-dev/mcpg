@@ -33,8 +33,8 @@ impl TaskObserver for TaskEvents {
             return;
         };
         // A task is owned by its caller's principal key. An anonymous
-        // caller's task is owned by a session id instead and belongs to
-        // nobody who can subscribe, so it is not raised at all.
+        // caller's task is owned by an address or a session id instead and
+        // belongs to nobody who can subscribe, so it is not raised at all.
         if !RequestIdentity::is_principal_key(&record.session_id) {
             return;
         }

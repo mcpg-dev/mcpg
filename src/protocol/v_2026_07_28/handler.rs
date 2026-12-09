@@ -49,8 +49,8 @@ use crate::protocol::v_2026_07_28::wire::request_meta::{
 };
 use crate::protocol::v_2026_07_28::wire::routing::map_client_message_to_operation;
 use crate::protocol::v_2026_07_28::wire::{
-    METHOD_HEADER, PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION, header_mismatch,
-    name_source_field, param_headers, validate_name_header,
+    METHOD_HEADER, NAME_HEADER, PROTOCOL_VERSION_HEADER, SUPPORTED_PROTOCOL_VERSION,
+    header_mismatch, name_source_field, param_headers, validate_name_header,
 };
 use crate::runtime::shared_services::SharedServices;
 use crate::runtime::{GatewayRuntime, RequestContext};
@@ -247,6 +247,15 @@ impl Handler {
                 name_source_field(body_method).or(events_name_field.filter(|_| events_names_one))
             {
                 validate_name_header(headers, body, source_field, body_id.clone())?;
+            }
+
+            // SEP-2663 has the client mirror `params.taskId` in `Mcp-Name`
+            // on the tasks methods. A request without the header is served;
+            // one whose header disagrees with the body is refused.
+            if matches!(body_method, "tasks/get" | "tasks/update" | "tasks/cancel")
+                && headers.contains_key(NAME_HEADER)
+            {
+                validate_name_header(headers, body, "taskId", body_id.clone())?;
             }
 
             // The `x-mcp-header` annotations of the tool's or event type's
@@ -475,7 +484,6 @@ mod tests {
     use crate::protocol::v_2026_07_28::dispatch::resources::resource_descriptor;
     use crate::protocol::v_2026_07_28::dispatch::support::map_request_state_decode_error;
     use crate::protocol::v_2026_07_28::dispatch::tasks::fold_resume_outcome_onto_task;
-    use crate::protocol::v_2026_07_28::wire::NAME_HEADER;
     use crate::runtime::shared_services::SharedServices;
     use std::sync::Arc;
 
@@ -956,6 +964,35 @@ mod tests {
         assert_eq!(err.status, 400);
         assert_eq!(err.error_code, -32020);
         assert!(err.message.contains("Mcp-Name"));
+    }
+
+    /// The tasks methods mirror `params.taskId` in `Mcp-Name`: a matching
+    /// header and no header are served, a mismatch is `HeaderMismatch`.
+    #[test]
+    fn tasks_methods_check_mcp_name_against_the_task_id() {
+        let h = Handler::new();
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": method,
+                "params": { "taskId": "task-1" }
+            });
+            let mut headers = HeaderMap::new();
+            headers.insert(METHOD_HEADER, method.parse().unwrap());
+            assert!(
+                h.validate_transport_headers(&headers, &body).is_ok(),
+                "{method} without Mcp-Name"
+            );
+            headers.insert(NAME_HEADER, "task-1".parse().unwrap());
+            assert!(
+                h.validate_transport_headers(&headers, &body).is_ok(),
+                "{method} with a matching Mcp-Name"
+            );
+            headers.insert(NAME_HEADER, "task-2".parse().unwrap());
+            let err = h.validate_transport_headers(&headers, &body).unwrap_err();
+            assert_eq!((err.status, err.error_code), (400, -32020), "{method}");
+        }
     }
 
     fn events_subscribe_body(name: &str) -> serde_json::Value {

@@ -95,6 +95,18 @@ pub(crate) enum PipelineOutcome {
     MissingCapability(MissingClientCapability),
 }
 
+impl PipelineOutcome {
+    /// The server-to-client requests a suspended pipeline awaits; none for
+    /// an outcome that is not a suspension.
+    pub(crate) fn into_input_requests(self) -> Vec<ServerJsonRpcRequest> {
+        match self {
+            Self::Suspended(request) => vec![request],
+            Self::SuspendedMulti(requests) => requests,
+            Self::Complete(_) | Self::MissingCapability(_) => Vec::new(),
+        }
+    }
+}
+
 /// What the retry that resumes a suspended pipeline brings of its own
 /// ([`ExecutionDispatcher::resume_pipeline`]).
 pub(crate) struct PipelineRetry {
@@ -840,6 +852,14 @@ impl ExecutionDispatcher {
         self.pipeline_configs
             .get(profile)
             .is_some_and(|cfg| cfg.steps.iter().any(|s| s.is_suspending()))
+    }
+
+    /// True when the pipeline `profile` creates its task once its first
+    /// input is answered.
+    pub(crate) fn pipeline_creates_task_after_first_input(&self, profile: &str) -> bool {
+        self.pipeline_configs.get(profile).is_some_and(|cfg| {
+            cfg.task_creation == crate::config::PipelineTaskCreation::AfterFirstInput
+        })
     }
 
     /// Execute a pipeline that may contain elicitation steps (suspendable).

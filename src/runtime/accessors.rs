@@ -431,4 +431,14 @@ impl GatewayRuntime {
     pub fn tool_task_support(&self, name: &str) -> Option<crate::backends::TaskSupport> {
         self.capability_registry.tool_task_support(name)
     }
+
+    /// True when the tool is a pipeline that creates its task once its
+    /// first input is answered (`task_creation: after_first_input`).
+    pub(crate) fn tool_creates_task_after_first_input(&self, name: &str) -> bool {
+        matches!(
+            self.capability_registry.tool_route(name),
+            Some(crate::backends::BackendInvocationRoute::Pipeline { profile })
+                if self.execution_dispatcher.pipeline_creates_task_after_first_input(&profile)
+        )
+    }
 }

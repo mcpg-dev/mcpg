@@ -19,3 +19,6 @@ input-required-result-basic-sampling
 input-required-result-capability-check
 # Wants elicitation + sampling + roots/list in one result; the gateway sends only elicitation.
 input-required-result-multiple-input-requests
+# Two checks need a tool `test_missing_capability` that requires the
+# sampling capability; the gateway serves no sampling, so no such tool exists.
+server-stateless

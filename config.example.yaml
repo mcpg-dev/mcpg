@@ -295,7 +295,9 @@ mcp:
 
       # --- Pipeline bindings ---
       # Pipelines chain multiple steps into a single tool invocation.
-      # Steps execute sequentially; each step can reference prior outputs via CEL.
+      # Steps execute sequentially; a CEL expression reads an earlier step's
+      # result as `steps.<id>.output`. An `http` step's output is the call
+      # envelope, so the upstream JSON is at `steps.<id>.output.response.json`.
 
       - name: orders.enrich_and_validate
         title: Enrich and Validate Order
@@ -322,14 +324,14 @@ mcp:
               max_response_bytes: 8192
               expected_status_codes: [200]
               require_json_response: true
-              input_transform: '{"order_id": steps.fetch_order.id, "items": steps.fetch_order.items}'
+              input_transform: '{"order_id": steps.fetch_order.output.response.json.id, "items": steps.fetch_order.output.response.json.items}'
             - kind: cel_gate
               id: validate_stock
-              expression: 'steps.enrich_inventory.all_in_stock == true'
+              expression: 'steps.enrich_inventory.output.response.json.all_in_stock == true'
               error_message: "One or more items are out of stock"
             - kind: transform
               id: build_response
-              expression: '{"order": steps.fetch_order, "inventory": steps.enrich_inventory, "validated": true}'
+              expression: '{"order": steps.fetch_order.output.response.json, "inventory": steps.enrich_inventory.output.response.json, "validated": true}'
         governance:
           minimum_trust: header_asserted
 
@@ -373,7 +375,7 @@ mcp:
               timeout_ms: 60000
             - kind: cel_gate
               id: check_confirmation
-              expression: 'steps.confirm_order.confirmed == true'
+              expression: 'steps.confirm_order.output.content.confirmed == true'
               error_message: "Order cancelled by user"
             - kind: mock
               id: place_order
@@ -385,8 +387,9 @@ mcp:
           minimum_trust: verified
 
       # --- Pipeline with an LLM call ---
-      # This pipeline calls an LLM provider through an LLM backend step
-      # (the `dev.mcpg.backend.llm.anthropic` plugin, see `plugins:` below).
+      # This pipeline calls the provider's HTTP API with an `http` step. The
+      # LLM backends (`anthropic_chat`, `openai_chat`, …) are tools of their
+      # own and cannot be pipeline steps.
 
       - name: content.summarize_and_translate
         title: Summarize and Translate
@@ -402,17 +405,21 @@ mcp:
               response:
                 title: "MCP Gateway Architecture"
                 body: "MCPG is a Model Context Protocol Gateway that sits between MCP clients and downstream systems..."
-            - kind: anthropic_chat
+            - kind: http
               id: summarize
-              input_transform: '{"body": steps.fetch_content.body}'
-              api_key: "${env.ANTHROPIC_API_KEY}"
-              model: claude-sonnet-4-5
-              prompt:
-                user: "Summarize the following text in 2-3 sentences: {{ input.body }}"
+              url: https://api.anthropic.com/v1/messages
+              method: post
+              headers:
+                x-api-key: "${env.ANTHROPIC_API_KEY}"
+                anthropic-version: "2023-06-01"
               timeout_ms: 30000
+              max_response_bytes: 65536
+              expected_status_codes: [200]
+              require_json_response: true
+              input_transform: '{"model": "claude-sonnet-4-5", "max_tokens": 512, "messages": [{"role": "user", "content": "Summarize the following text in 2-3 sentences: " + steps.fetch_content.output.body}]}'
             - kind: transform
               id: build_result
-              expression: '{"title": steps.fetch_content.title, "summary": steps.summarize}'
+              expression: '{"title": steps.fetch_content.output.title, "summary": steps.summarize.output.response.json.content[0].text}'
         governance:
           minimum_trust: header_asserted
 

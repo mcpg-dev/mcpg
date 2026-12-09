@@ -11,7 +11,9 @@ use crate::protocol::v_2026_07_28::dispatch::mrtr::{
 use crate::protocol::v_2026_07_28::dispatch::support::{
     handler_client_error, handler_internal_error, stamp_complete_result_type,
 };
-use crate::protocol::v_2026_07_28::dispatch::tasks::client_declared_tasks_extension;
+use crate::protocol::v_2026_07_28::dispatch::tasks::{
+    client_declared_tasks_extension, resume_into_task, tasks_extension_required,
+};
 use crate::protocol::v_2026_07_28::wire::tools::{
     CacheScope, ToolCallParams, ToolDescriptor, ToolsListParams, ToolsListResult,
 };
@@ -168,6 +170,13 @@ pub(crate) async fn dispatch_tools_call(
         ) {
             return refused;
         }
+        if client_declared_tasks_extension(ctx)
+            && runtime.tool_creates_task_after_first_input(&params.name)
+        {
+            return resume_into_task(ctx, runtime, services, request_id, &params.name, resumption)
+                .boxed()
+                .await;
+        }
         return dispatch_mrtr_resumption(ctx, runtime, services, request_id, resumption)
             .boxed()
             .await;
@@ -190,16 +199,24 @@ async fn run_tools_call(
     //   * the client declared `io.modelcontextprotocol/tasks` on this
     //     request (the server MUST NOT return a task otherwise), AND
     //   * the tool's configured `taskSupport` is `optional` or `required`
-    //     (absent ⇒ `forbidden` ⇒ never a task).
+    //     (absent ⇒ `forbidden` ⇒ never a task), AND
+    //   * the tool does not create its task after its first input; that
+    //     call runs inline up to the input request.
     //
-    // Otherwise the call runs inline, a `required` tool included: a client
-    // that did not declare the extension still gets a usable result.
-    let materialize_as_task = client_declared_tasks_extension(ctx)
+    // A `required` tool runs only as a task, so a client that did not
+    // declare the extension gets `-32021`.
+    let declared = client_declared_tasks_extension(ctx);
+    let task_support = runtime.tool_task_support(&params.name);
+    if !declared && task_support == Some(crate::backends::TaskSupport::Required) {
+        return tasks_extension_required(Some(request_id));
+    }
+    let materialize_as_task = declared
         && matches!(
-            runtime.tool_task_support(&params.name),
+            task_support,
             Some(crate::backends::TaskSupport::Optional)
                 | Some(crate::backends::TaskSupport::Required)
-        );
+        )
+        && !runtime.tool_creates_task_after_first_input(&params.name);
 
     let call = crate::protocol::ToolCallParams {
         name: params.name,

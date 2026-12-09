@@ -534,33 +534,39 @@ pub(crate) fn merge_plugin_gate_meta(
     result_value
 }
 
-/// Map a single suspended server request into the SEP-2322
-/// `inputRequests` map (keyed by the server-minted correlation token),
-/// serialized as the `Value` the task store persists. Mirrors the
-/// translation in `build_input_required_response_multi` so a
-/// task awaiting input surfaces the same `inputRequests` shape on
-/// `tasks/get` that the inline MRTR path emits.
-pub(crate) fn input_requests_from_server_request(
-    server_request: &crate::protocol::ServerJsonRpcRequest,
+/// Map the server requests a suspended pipeline awaits (one, or a
+/// `gather` step's batch) into the SEP-2322 `inputRequests` map (keyed by
+/// each server-minted correlation token), serialized as the `Value` the
+/// task store persists. Mirrors the translation in
+/// `build_input_required_response_multi` so a task awaiting input surfaces
+/// the same `inputRequests` shape on `tasks/get` that the inline MRTR path
+/// emits.
+pub(crate) fn input_requests_from_server_requests(
+    server_requests: &[crate::protocol::ServerJsonRpcRequest],
 ) -> Result<serde_json::Value, String> {
     use crate::protocol::v_2026_07_28::wire::mrtr::InputRequest;
 
-    let input_request = match server_request.method.as_str() {
-        "elicitation/create" => InputRequest::Elicitation {
-            params: server_request.params.clone(),
-        },
-        other => {
-            return Err(format!(
-                "task input cannot translate `{other}` to InputRequest"
-            ));
-        }
-    };
-    let correlation_token = match &server_request.id {
-        serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
+    if server_requests.is_empty() {
+        return Err("the suspended pipeline awaits no input".to_owned());
+    }
     let mut map = std::collections::BTreeMap::new();
-    map.insert(correlation_token, input_request);
+    for server_request in server_requests {
+        let input_request = match server_request.method.as_str() {
+            "elicitation/create" => InputRequest::Elicitation {
+                params: server_request.params.clone(),
+            },
+            other => {
+                return Err(format!(
+                    "task input cannot translate `{other}` to InputRequest"
+                ));
+            }
+        };
+        let correlation_token = match &server_request.id {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        map.insert(correlation_token, input_request);
+    }
     serde_json::to_value(&map).map_err(|e| format!("failed to serialize task inputRequests: {e}"))
 }
 

@@ -340,18 +340,27 @@ The gateway sends no `roots/list` and no `sampling/createMessage`: MCP
 2026-07-28 deprecates both. A `kind: roots_list` or `kind: sampling` step,
 or a `gather` input of `kind: roots` or `kind: sampling`, is refused at config
 load. Pass the directories or URIs a tool works on as tool arguments, and
-call an LLM with an LLM backend step (`anthropic_chat`, `openai_chat`,
-`gemini_chat`, `compat_chat` — the `dev.mcpg.backend.llm.*` plugins):
+call an LLM provider's API with an `http` step. The LLM backends
+(`anthropic_chat`, `openai_chat`, `gemini_chat`, `compat_chat` — the
+`dev.mcpg.backend.llm.*` plugins) serve a model as a tool of its own; they
+do not declare `pipeline_capable`, so a pipeline step of their kind is
+refused at boot.
 
 ```yaml
-- kind: anthropic_chat
-  id: "ai_analysis"
-  input_transform: '{"data": steps.fetch.output}'
-  api_key: "${env.ANTHROPIC_API_KEY}"
-  model: claude-sonnet-4-5
-  prompt:
-    user: "Analyze this data: {{ input.data }}"
+- kind: http
+  id: ai_analysis
+  url: https://api.anthropic.com/v1/messages
+  method: post
+  headers:
+    x-api-key: "${env.ANTHROPIC_API_KEY}"
+    anthropic-version: "2023-06-01"
+  timeout_ms: 30000
+  max_response_bytes: 65536
+  require_json_response: true
+  input_transform: '{"model": "claude-sonnet-4-5", "max_tokens": 1024, "messages": [{"role": "user", "content": "Analyze this data: " + steps.fetch.output.response.body}]}'
 ```
+
+The model's text is at `steps.ai_analysis.output.response.json.content[0].text`.
 
 ## Pipeline Execution Lifecycle
 

@@ -1641,7 +1641,9 @@ impl GatewayRuntime {
                                     }
                                     r
                                 }
-                                execution::PipelineOutcome::Suspended(server_request) => {
+                                suspended @ (execution::PipelineOutcome::Suspended(_)
+                                | execution::PipelineOutcome::SuspendedMulti(_)) => {
+                                    let server_requests = suspended.into_input_requests();
                                     // Tag the suspended pipeline with the
                                     // owning task so the resume handler can
                                     // find it.
@@ -1693,7 +1695,8 @@ impl GatewayRuntime {
                                         }
                                     };
                                     let input_requests =
-                                        match input_requests_from_server_request(&server_request) {
+                                        match input_requests_from_server_requests(&server_requests)
+                                        {
                                             Ok(m) => m,
                                             Err(error) => {
                                                 fail_task(error);
@@ -1731,23 +1734,6 @@ impl GatewayRuntime {
                                         &task_id_clone,
                                         crate::protocol::TaskStatus::Failed,
                                         task_store::TerminalEnvelope::error(missing.error_body()),
-                                    );
-                                    return;
-                                }
-                                execution::PipelineOutcome::SuspendedMulti(_) => {
-                                    // A `gather` step asks for several inputs
-                                    // at once; a task records one input
-                                    // request.
-                                    let _ = task_store.store_task_terminal(
-                                        &task_id_clone,
-                                        crate::protocol::TaskStatus::Failed,
-                                        task_store::TerminalEnvelope::error(JsonRpcErrorBody {
-                                            code: -32603,
-                                            message: "a gather step that asks for several inputs \
-                                                          at once cannot run as a task"
-                                                .to_owned(),
-                                            data: None,
-                                        }),
                                     );
                                     return;
                                 }

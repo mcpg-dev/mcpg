@@ -785,6 +785,48 @@ fn principal_keys_are_told_apart_from_session_ids() {
     }
 }
 
+/// An anonymous HTTP caller's per-request session is not a stable owner,
+/// so its tasks are owned by its address: a later request from the same
+/// address owns them, one from another address does not. A principal
+/// owns its tasks from any address, and an anonymous caller with a
+/// lasting session (or no address) is owned by its session.
+#[test]
+fn an_anonymous_http_caller_owns_its_tasks_by_its_address() {
+    let anonymous_request = |ip: &str| {
+        let mut ctx = RequestContext::new(
+            GatewayRequestId::new(),
+            None,
+            anonymous(),
+            TransportKind::Http,
+        );
+        ctx.session_id = Some(uuid::Uuid::new_v4().to_string());
+        ctx.session_ephemeral = true;
+        ctx.client_ip = Some(ip.parse().expect("an address"));
+        ctx
+    };
+    let first = anonymous_request("192.0.2.7").task_owner_key();
+    assert_eq!(first.as_deref(), Some("anonymous_ip::192.0.2.7"));
+    assert_eq!(anonymous_request("192.0.2.7").task_owner_key(), first);
+    assert_ne!(anonymous_request("192.0.2.8").task_owner_key(), first);
+    assert!(!RequestIdentity::is_principal_key(
+        first.as_deref().unwrap()
+    ));
+
+    let mut lasting = anonymous_request("192.0.2.7");
+    lasting.session_ephemeral = false;
+    assert_eq!(lasting.task_owner_key(), lasting.session_id);
+    let mut no_address = anonymous_request("192.0.2.7");
+    no_address.client_ip = None;
+    assert_eq!(no_address.task_owner_key(), no_address.session_id);
+
+    let mut principal = anonymous_request("192.0.2.7");
+    principal.identity = header_asserted("alice");
+    assert_eq!(
+        principal.task_owner_key(),
+        header_asserted("alice").synthetic_principal_key()
+    );
+}
+
 #[test]
 fn runtime_default_policy_chain_is_empty() {
     // The simpler `try_new_with_runtime_controls` constructor

@@ -80,8 +80,8 @@ pub use backend::{
     NatsBackendConfig, PipelineBackendConfig, PipelineBackendStepConfig, PipelineCelGateStepConfig,
     PipelineElicitationMode, PipelineElicitationStepConfig, PipelineGatherStepConfig,
     PipelineProgressStepConfig, PipelineSqlAwaitStepConfig, PipelineSqlTxNestedStep,
-    PipelineSqlTxStepConfig, PipelineStepConfig, PipelineTransformStepConfig, PromptArgumentConfig,
-    RetryConfig, binding_icons,
+    PipelineSqlTxStepConfig, PipelineStepConfig, PipelineTaskCreation, PipelineTransformStepConfig,
+    PromptArgumentConfig, RetryConfig, binding_icons,
 };
 pub use capability_state::{
     CancellationConfig, ConflictPolicy, DeliveryConfig, IdempotencyConfig, IdempotencyScopeKind,

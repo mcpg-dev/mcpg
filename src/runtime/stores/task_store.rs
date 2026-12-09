@@ -13,8 +13,9 @@
 //! The owner key is the request **principal**
 //! (`RequestContext::task_owner_key`), so a task created on one cluster
 //! replica is pollable from another via `tasks/get` (the principal is
-//! identical everywhere; a per-replica session is not). An anonymous
-//! caller's tasks are owned by its session.
+//! identical everywhere; a per-replica session is not). An anonymous HTTP
+//! caller's tasks are owned by its address, and the unguessable task id is
+//! their bearer; an anonymous stdio caller's tasks are owned by its session.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -117,6 +118,11 @@ pub struct TaskRecord {
     /// on `tasks/get`. `None` while the task is not awaiting input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_requests: Option<Value>,
+    /// The `inputResponses` a `tasks/update` gave for some of the
+    /// outstanding requests, held until every request has its answer and
+    /// the pipeline resumes with all of them. `None` while none is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_responses: Option<Value>,
 }
 
 /// Error type for task store operations.
@@ -240,6 +246,21 @@ pub trait TaskStore: Send + Sync + std::fmt::Debug {
         _session_id: &str,
         _request_state: String,
         _input_requests: Value,
+    ) -> Result<(), TaskStoreError> {
+        Ok(())
+    }
+
+    /// Hold `input_responses`, the answers to some of an `input_required`
+    /// task's requests, and leave `remaining_requests` outstanding. The
+    /// task stays `input_required`. No-op default.
+    ///
+    /// Ownership-gated like every accessor.
+    fn hold_input_responses(
+        &self,
+        _task_id: &str,
+        _session_id: &str,
+        _input_responses: Value,
+        _remaining_requests: Value,
     ) -> Result<(), TaskStoreError> {
         Ok(())
     }
@@ -450,6 +471,7 @@ impl TaskStore for KvBackedTaskStore {
                 terminal_envelope: None,
                 request_state: None,
                 input_requests: None,
+                input_responses: None,
             };
             let bytes = serde_json::to_vec(&record)
                 .map_err(|e| TaskStoreError::Internal(format!("encode TaskRecord: {e}")))?;
@@ -597,6 +619,45 @@ impl TaskStore for KvBackedTaskStore {
             record.task.last_updated_at = Utc::now().to_rfc3339();
             record.request_state = Some(request_state);
             record.input_requests = Some(input_requests);
+            record.input_responses = None;
+            let ttl = self.remaining_ttl(&record);
+            let bytes = serde_json::to_vec(&record)
+                .map_err(|e| TaskStoreError::Internal(format!("encode TaskRecord: {e}")))?;
+            self.state
+                .put(&key, bytes::Bytes::from(bytes), Some(ttl))
+                .await
+                .map_err(|e| TaskStoreError::Internal(format!("kv put: {e}")))?;
+            self.notify(&record);
+            Ok(())
+        })
+    }
+
+    fn hold_input_responses(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        input_responses: Value,
+        remaining_requests: Value,
+    ) -> Result<(), TaskStoreError> {
+        let key = Self::task_key(task_id);
+        Self::block(async {
+            let value = self
+                .state
+                .get(&key)
+                .await
+                .map_err(|e| TaskStoreError::Internal(format!("kv get: {e}")))?;
+            let v = value.ok_or(TaskStoreError::NotFound)?;
+            let mut record: TaskRecord = serde_json::from_slice(&v.bytes)
+                .map_err(|e| TaskStoreError::Internal(format!("decode TaskRecord: {e}")))?;
+            if record.session_id != session_id {
+                return Err(TaskStoreError::Forbidden);
+            }
+            if is_terminal_status(record.task.status) {
+                return Err(TaskStoreError::AlreadyTerminal);
+            }
+            record.task.last_updated_at = Utc::now().to_rfc3339();
+            record.input_responses = Some(input_responses);
+            record.input_requests = Some(remaining_requests);
             let ttl = self.remaining_ttl(&record);
             let bytes = serde_json::to_vec(&record)
                 .map_err(|e| TaskStoreError::Internal(format!("encode TaskRecord: {e}")))?;

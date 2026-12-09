@@ -38,6 +38,7 @@ mod tests {
             terminal_envelope,
             request_state: None,
             input_requests: None,
+            input_responses: None,
         }
     }
 

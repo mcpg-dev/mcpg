@@ -125,6 +125,29 @@ build_artifacts() {
   echo "==> mock backend: ${MOCK_LIB}"
 }
 
+# The scenario name of a result dir: server-<name>-<run timestamp>.
+scenario_name() {
+  local scen
+  scen="$(basename "$1")"
+  scen="${scen#server-}"
+  scen="${scen#client-}"
+  echo "${scen}" | sed -E 's/-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9Z-]+$//'
+}
+
+# Failing scenarios in results dir $1 that allowlist $2 does not list.
+unlisted_failures() {
+  local dir scen
+  for dir in "$1"/*/; do
+    [[ -f "${dir}/checks.json" ]] || continue
+    grep -q '"status": "FAILURE"' "${dir}/checks.json" || continue
+    scen="$(scenario_name "${dir}")"
+    if [[ -f "$2" ]] && grep -v '^[[:space:]]*#' "$2" | grep -qxF "${scen}"; then
+      continue
+    fi
+    echo "${scen}"
+  done
+}
+
 run_one_version() {
   local spec_version="$1"
   local timestamp
@@ -149,6 +172,10 @@ plugins:
     source:
       path: $(winpath "${MOCK_LIB}")
 YAML
+  # The config serves skills from a path relative to itself.
+  if [[ -d "${SCRIPT_DIR}/skills" ]]; then
+    cp -R "${SCRIPT_DIR}/skills" "${results_dir}/skills"
+  fi
 
   local mcpg_log="${results_dir}/mcpg.log"
   echo "==> starting MCPG on 127.0.0.1:${MCPG_PORT} (log: ${mcpg_log}, bin: ${MCPG_BIN})"
@@ -182,13 +209,17 @@ YAML
   local conformance_args=(
     server
     --url "http://127.0.0.1:${MCPG_PORT}/mcp"
-    --spec-version "${spec_version}"
-    --suite active
     --output-dir "$(winpath "${results_dir}")"
     --verbose
   )
   if [[ -n "${SCENARIO}" ]]; then
-    conformance_args+=(--scenario "${SCENARIO}")
+    # --force: an extension scenario is off the spec timeline and is
+    # otherwise skipped as not applicable.
+    conformance_args+=(--spec-version "${spec_version}" --scenario "${SCENARIO}" --force)
+  else
+    # Every scenario the revision requires, frozen at its release, plus the
+    # extension and pending scenarios it reports without scoring them.
+    conformance_args+=(--requirements "${spec_version}")
   fi
 
   echo "==> running conformance@${CONFORMANCE_VERSION}: ${conformance_args[*]}"
@@ -202,12 +233,13 @@ YAML
   # reds the gate on the first run.
   local attempts=$(( ${CONFORMANCE_RETRIES:-0} + 1 ))
   local attempt exit_code=0
+  local allowlist="${SCRIPT_DIR}/expected-failures-${spec_version}.txt"
   for (( attempt = 1; attempt <= attempts; attempt++ )); do
     if (( attempt > 1 )); then
       echo "==> conformance attempt ${attempt}/${attempts} (previous attempt failed — retrying timing-sensitive scenarios on a clean results dir)"
-      # `effective-config.yaml` + `mcpg.log` live here too; preserve them, drop
-      # only the per-scenario result subdirs the summary globs.
-      find "${results_dir}" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} +
+      # `effective-config.yaml`, `mcpg.log` and `skills/` live here too;
+      # preserve them, drop only the per-scenario result subdirs.
+      find "${results_dir}" -mindepth 1 -maxdepth 1 -type d ! -name skills -exec rm -rf {} +
     fi
     set +e
     npx -y "@modelcontextprotocol/conformance@${CONFORMANCE_VERSION}" \
@@ -216,7 +248,29 @@ YAML
     exit_code=${PIPESTATUS[0]}
     set -e
     [[ ${exit_code} -eq 0 ]] && break
+    # Allowlisted failures recur on every attempt; retry only for others.
+    [[ -z "$(unlisted_failures "${results_dir}" "${allowlist}")" ]] && break
   done
+
+  # Extension scenarios that no requirement set includes run one by one,
+  # into the same results dir.
+  local extensions="${SCRIPT_DIR}/extension-scenarios.txt"
+  if [[ -z "${SCENARIO}" && -f "${extensions}" ]]; then
+    local ext ext_exit
+    while read -r ext; do
+      [[ -z "${ext}" || "${ext}" == \#* ]] && continue
+      echo "==> extension scenario: ${ext}"
+      set +e
+      npx -y "@modelcontextprotocol/conformance@${CONFORMANCE_VERSION}" \
+        server --url "http://127.0.0.1:${MCPG_PORT}/mcp" \
+        --spec-version "${spec_version}" --scenario "${ext}" --force \
+        --output-dir "$(winpath "${results_dir}")" --verbose \
+        </dev/null 2>&1 | tee -a "${results_dir}/conformance.log"
+      ext_exit=${PIPESTATUS[0]}
+      set -e
+      [[ ${ext_exit} -ne 0 ]] && exit_code=${ext_exit}
+    done <"${extensions}"
+  fi
 
   kill "${mcpg_pid}" 2>/dev/null || true
   wait "${mcpg_pid}" 2>/dev/null || true
@@ -239,32 +293,36 @@ YAML
   # implemented scenario, without permanently training everyone to ignore
   # a red gate. Remove entries as the features land; an entry that stops
   # failing is reported so the list can't silently rot.
-  local allowlist="${SCRIPT_DIR}/expected-failures-${spec_version}.txt"
-  if [[ ${exit_code} -ne 0 && -f "${allowlist}" ]]; then
-    local unexpected=() expected_hits=()
+  #
+  # The suite's exit code counts scored scenarios only, so the failing
+  # scenarios are read from the results on every run: an unscored
+  # extension or pending scenario that starts to fail reds the run too.
+  if [[ -f "${allowlist}" ]]; then
+    local unexpected=() expected_hits=() green=()
     local dir scen
     for dir in "${results_dir}"/*/; do
       [[ -f "${dir}/checks.json" ]] || continue
-      grep -q '"status": "FAILURE"' "${dir}/checks.json" || continue
-      scen="$(basename "${dir}")"
-      scen="${scen#server-}"
-      scen="${scen#client-}"
-      # Strip the trailing run timestamp (…-2026-06-11T16-31-36-361Z).
-      scen="$(echo "${scen}" | sed -E 's/-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9Z-]+$//')"
-      if grep -v '^[[:space:]]*#' "${allowlist}" | grep -qxF "${scen}"; then
-        expected_hits+=("${scen}")
-      else
-        unexpected+=("${scen}")
+      scen="$(scenario_name "${dir}")"
+      local listed=0
+      grep -v '^[[:space:]]*#' "${allowlist}" | grep -qxF "${scen}" && listed=1
+      if grep -q '"status": "FAILURE"' "${dir}/checks.json"; then
+        if (( listed )); then expected_hits+=("${scen}"); else unexpected+=("${scen}"); fi
+      elif (( listed )); then
+        green+=("${scen}")
       fi
     done
-    if [[ ${#unexpected[@]} -eq 0 && ${#expected_hits[@]} -gt 0 ]]; then
+    if [[ ${#green[@]} -gt 0 ]]; then
+      echo "==> allowlisted but passing — remove from $(basename "${allowlist}"): ${green[*]}"
+    fi
+    if [[ ${#unexpected[@]} -gt 0 ]]; then
+      echo "==> UNEXPECTED failing scenario(s): ${unexpected[*]}"
+      [[ ${#expected_hits[@]} -gt 0 ]] && echo "    (allowlisted, also failing: ${expected_hits[*]})"
+      exit_code=1
+    elif [[ ${#expected_hits[@]} -gt 0 ]]; then
       echo "==> all failing scenario(s) are allowlisted in $(basename "${allowlist}"):"
       printf '      %s\n' "${expected_hits[@]}"
       echo "    treating run as PASS — remove entries as the features land."
       exit_code=0
-    elif [[ ${#unexpected[@]} -gt 0 ]]; then
-      echo "==> UNEXPECTED failing scenario(s): ${unexpected[*]}"
-      [[ ${#expected_hits[@]} -gt 0 ]] && echo "    (allowlisted, also failing: ${expected_hits[*]})"
     fi
   fi
   return "${exit_code}"

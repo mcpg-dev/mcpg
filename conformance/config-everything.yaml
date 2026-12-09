@@ -155,19 +155,34 @@ mcp:
                 text: "This tool intentionally returns an error for testing"
 
       - name: json_schema_2020_12_tool
-        description: "Tool with JSON Schema 2020-12 features for conformance testing (SEP-1613)"
+        description: "Tool with JSON Schema 2020-12 features (SEP-1613, SEP-2106)"
         input_schema:
+          $schema: "https://json-schema.org/draft/2020-12/schema"
           type: object
-          properties:
-            name:
-              type: string
+          $defs:
             address:
+              $anchor: addressDef
               type: object
               properties:
-                street:
-                  type: string
-                city:
-                  type: string
+                street: { type: string }
+                city: { type: string }
+          properties:
+            name: { type: string }
+            address: { $ref: "#/$defs/address" }
+            contactMethod: { type: string, enum: [phone, email] }
+            phone: { type: string }
+            email: { type: string }
+          allOf:
+            - anyOf:
+                - required: [phone]
+                - required: [email]
+          if:
+            properties:
+              contactMethod: { const: phone }
+            required: [contactMethod]
+          then: { required: [phone] }
+          else: { required: [email] }
+          additionalProperties: false
         governance:
           minimum_trust: unauthenticated
         backend:
@@ -209,7 +224,7 @@ mcp:
             - kind: transform
               id: build_text
               expression: |
-                "User response: action=" + string(steps.ask_user.action) + ", content=" + string(steps.ask_user.content)
+                "User response: action=" + string(steps.ask_user.output.action) + ", content=" + string(steps.ask_user.output.content)
 
       - name: test_elicitation_sep1034_defaults
         description: Tests elicitation with default values per SEP-1034
@@ -254,7 +269,7 @@ mcp:
             - kind: transform
               id: build_text
               expression: |
-                "Elicitation completed: action=" + string(steps.form_with_defaults.action) + ", content=" + string(steps.form_with_defaults.content)
+                "Elicitation completed: action=" + string(steps.form_with_defaults.output.action) + ", content=" + string(steps.form_with_defaults.output.content)
 
       - name: test_elicitation_sep1330_enums
         description: Tests elicitation with enum schema improvements per SEP-1330
@@ -318,7 +333,7 @@ mcp:
             - kind: transform
               id: build_text
               expression: |
-                "Elicitation completed: action=" + string(steps.enum_form.action) + ", content=" + string(steps.enum_form.content)
+                "Elicitation completed: action=" + string(steps.enum_form.output.action) + ", content=" + string(steps.enum_form.output.content)
 
       # ── MRTR fixtures ───────────────────────────────────────────
       # These tool names are hardcoded by the conformance suite's
@@ -354,7 +369,7 @@ mcp:
             - kind: transform
               id: build_text
               expression: |
-                "Hello, " + string(steps.ask_user_name.content.name) + "!"
+                "Hello, " + string(steps.ask_user_name.output.content.name) + "!"
 
       - name: test_input_required_result_request_state
         description: MRTR — exercise requestState round-trip
@@ -368,19 +383,19 @@ mcp:
           pipeline_timeout_ms: 60000
           steps:
             - kind: elicitation
-              id: ask_user_name
-              correlation_token: user_name
-              message: "Please enter your name (request-state round-trip)"
+              id: confirm
+              correlation_token: confirm
+              message: "Please confirm"
               requested_schema:
                 type: object
                 properties:
-                  name: { type: string }
-                required: [name]
+                  ok: { type: boolean }
+                required: [ok]
               timeout_ms: 30000
             - kind: transform
               id: build_text
               expression: |
-                "Hello, " + string(steps.ask_user_name.content.name) + "!"
+                "state-ok: confirmed=" + string(steps.confirm.output.content.ok)
 
       - name: test_input_required_result_tampered_state
         description: MRTR — same as request_state; MCPG rejects tampered tokens via codec
@@ -406,7 +421,7 @@ mcp:
             - kind: transform
               id: build_text
               expression: |
-                "Hello, " + string(steps.ask_user_name.content.name) + "!"
+                "Hello, " + string(steps.ask_user_name.output.content.name) + "!"
 
       - name: test_input_required_result_capabilities
         description: >-
@@ -440,7 +455,7 @@ mcp:
                 "Pipeline completed with provided inputs"
 
       - name: test_input_required_result_multi_round
-        description: MRTR — two-round elicitation (first_name then last_name)
+        description: MRTR — two-round elicitation (name, then favourite color)
         input_schema:
           type: object
           properties: {}
@@ -451,29 +466,29 @@ mcp:
           pipeline_timeout_ms: 60000
           steps:
             - kind: elicitation
-              id: ask_first_name
-              correlation_token: first_name
-              message: "What's your first name?"
+              id: step1
+              correlation_token: step1
+              message: "Step 1: What is your name?"
               requested_schema:
                 type: object
                 properties:
-                  first_name: { type: string }
-                required: [first_name]
+                  name: { type: string }
+                required: [name]
               timeout_ms: 30000
             - kind: elicitation
-              id: ask_last_name
-              correlation_token: last_name
-              message: "What's your last name?"
+              id: step2
+              correlation_token: step2
+              message: "Step 2: What is your favorite color?"
               requested_schema:
                 type: object
                 properties:
-                  last_name: { type: string }
-                required: [last_name]
+                  color: { type: string }
+                required: [color]
               timeout_ms: 30000
             - kind: transform
               id: build_text
               expression: |
-                "Hello, " + string(steps.ask_first_name.content.first_name) + " " + string(steps.ask_last_name.content.last_name) + "!"
+                "Hello, " + string(steps.step1.output.content.name) + "! Your favorite color is " + string(steps.step2.output.content.color) + "."
 
       - name: test_input_required_result_multiple_inputs
         description: >-
@@ -549,6 +564,233 @@ mcp:
               # didn't send one (the pipeline still produces output).
               expression: |
                 "progress notifications emitted"
+
+      # ── Custom request headers (SEP-2243) ───────────────────────
+
+      - name: test_custom_header
+        description: A string argument that also travels as the Mcp-Param-Region header.
+        input_schema:
+          type: object
+          properties:
+            region:
+              type: string
+              x-mcp-header: Region
+          required: [region]
+        governance:
+          minimum_trust: unauthenticated
+        backend:
+          kind: mock
+          passthrough: true
+          response:
+            content:
+              - type: text
+                text: "custom header tool ran"
+
+      # ── server-stateless diagnostic tools (SEP-2575) ────────────
+
+      - name: test_streaming_elicitation
+        description: Asks for one input; the response stream must carry no independent requests.
+        input_schema:
+          type: object
+          properties: {}
+        governance:
+          minimum_trust: unauthenticated
+        backend:
+          kind: pipeline
+          pipeline_timeout_ms: 60000
+          steps:
+            - kind: elicitation
+              id: ask
+              message: "Continue?"
+              requested_schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                required: [ok]
+              timeout_ms: 30000
+            - kind: transform
+              id: done
+              expression: |
+                "streamed"
+
+      # The gateway sends no notifications/message in 2026-07-28, so a plain
+      # tool exercises the no-log-without-logLevel requirement.
+      - name: test_logging_tool
+        description: Runs without a log level; must emit no log notification.
+        input_schema:
+          type: object
+          properties: {}
+        governance:
+          minimum_trust: unauthenticated
+        backend:
+          kind: mock
+          passthrough: true
+          response:
+            content:
+              - type: text
+                text: "logging tool ran"
+
+      # ── Tasks extension fixtures (SEP-2663, `tasks-*` scenarios) ─
+
+      - name: greet
+        description: Sync-only tool; returns a greeting.
+        input_schema:
+          type: object
+          properties:
+            name: { type: string }
+          required: [name]
+        governance:
+          minimum_trust: unauthenticated
+        backend:
+          kind: pipeline
+          steps:
+            - kind: transform
+              id: greet
+              expression: |
+                "Hello, " + string(arguments.name) + "!"
+
+      - name: slow_compute
+        description: Task-supporting tool that takes a few seconds.
+        input_schema:
+          type: object
+          properties:
+            seconds: { type: number }
+        task_support: optional
+        governance:
+          minimum_trust: unauthenticated
+        backend:
+          kind: mock
+          delay_ms: 3000
+          passthrough: true
+          response:
+            content:
+              - type: text
+                text: "computed"
+
+      - name: failing_job
+        description: Task-required tool that reports a tool execution error.
+        input_schema:
+          type: object
+          properties: {}
+        task_support: required
+        governance:
+          minimum_trust: unauthenticated
+        backend:
+          kind: mock
+          delay_ms: 1000
+          error: true
+          error_message: "the job failed"
+
+      - name: protocol_error_job
+        description: Task-supporting tool that ends in a protocol error.
+        input_schema:
+          type: object
+          properties: {}
+        task_support: optional
+        governance:
+          minimum_trust: unauthenticated
+        backend:
+          kind: pipeline
+          steps:
+            # The suite's client declares form-mode elicitation only, so
+            # this step ends the task with a missing-capability protocol error.
+            - kind: elicitation
+              id: open_page
+              mode: url
+              url: "https://example.com/approve"
+              message: "Approve the job"
+              timeout_ms: 30000
+
+      - name: confirm_delete
+        description: Task-supporting tool that asks for one confirmation.
+        input_schema:
+          type: object
+          properties:
+            filename: { type: string }
+          required: [filename]
+        task_support: optional
+        governance:
+          minimum_trust: unauthenticated
+        backend:
+          kind: pipeline
+          pipeline_timeout_ms: 60000
+          steps:
+            - kind: elicitation
+              id: confirm
+              message: "Delete ${arguments.filename}?"
+              requested_schema:
+                type: object
+                properties:
+                  confirm: { type: boolean }
+                required: [confirm]
+              timeout_ms: 30000
+            - kind: transform
+              id: done
+              expression: |
+                "Deleted " + string(arguments.filename)
+
+      - name: multi_input
+        description: Task-supporting tool that asks for two inputs at once.
+        input_schema:
+          type: object
+          properties: {}
+        task_support: optional
+        governance:
+          minimum_trust: unauthenticated
+        backend:
+          kind: pipeline
+          pipeline_timeout_ms: 60000
+          steps:
+            - kind: gather
+              id: inputs
+              inputs:
+                - kind: elicitation
+                  correlation_token: first
+                  message: "First input"
+                  requested_schema:
+                    type: object
+                    properties:
+                      name: { type: string }
+                      confirm: { type: boolean }
+                - kind: elicitation
+                  correlation_token: second
+                  message: "Second input"
+                  requested_schema:
+                    type: object
+                    properties:
+                      name: { type: string }
+                      confirm: { type: boolean }
+            - kind: transform
+              id: done
+              expression: |
+                "Gathered " + string(steps.inputs.output.first.content.name) + " and " + string(steps.inputs.output.second.content.name)
+
+      - name: test_tool_with_task
+        description: Task-required tool that asks for a name, then runs as a task.
+        input_schema:
+          type: object
+          properties: {}
+        task_support: required
+        governance:
+          minimum_trust: unauthenticated
+        backend:
+          kind: pipeline
+          pipeline_timeout_ms: 60000
+          task_creation: after_first_input
+          steps:
+            - kind: elicitation
+              id: ask
+              message: "What is your name?"
+              requested_schema:
+                type: object
+                properties:
+                  name: { type: string }
+                required: [name]
+              timeout_ms: 30000
+            - kind: transform
+              id: done
+              expression: |
+                "Task finished for " + string(steps.ask.output.content.name)
 
       # ── Deferred follow-ups ─────────────────────────────────────
       #
@@ -775,6 +1017,12 @@ mcp:
                     }
                   ]
                 }
+
+  # Served for the SEP-2640 `sep-2640-skills-*` scenarios. run.sh copies
+  # ./skills next to the config it runs, so the relative path resolves.
+  skills:
+    sources:
+      - path: skills
 
   configurations:
     request_state:

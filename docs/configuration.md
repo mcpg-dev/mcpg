@@ -2897,7 +2897,7 @@ Gate on synthesized change notifications. The gateway's listener on an upstream 
 | Field | Type | Default | Summary |
 | --- | --- | --- | --- |
 | `default_ttl_ms` | integer | `1800000` | TTL of a task the gateway creates for a task-augmented `tools/call`; the reaper deletes the task once it has elapsed. |
-| `max_tasks_per_session` | integer | `256` | Maximum concurrent tasks one task owner holds (the principal, or the session row of an anonymous caller). Creation above this quota is rejected with JSON-RPC `-32603 Internal error` rather than silently succeeding. `0` disables the quota. |
+| `max_tasks_per_session` | integer | `256` | Maximum concurrent tasks one task owner holds (the principal; the address of an anonymous HTTP caller; else the session row of an anonymous caller). Creation above this quota is rejected with JSON-RPC `-32603 Internal error` rather than silently succeeding. `0` disables the quota. |
 | `reaper_interval_ms` | integer | `60000` | Background reaper sweep interval. The reaper deletes records whose `created_at + ttl` has elapsed. |
 | `store` | [`StoreOverrideConfig`](#storeoverrideconfig) (optional) |  |  |
 

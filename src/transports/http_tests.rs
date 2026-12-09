@@ -3706,6 +3706,7 @@ fn build_pipeline_state() -> AppState {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 5000,
+                task_creation: Default::default(),
                 steps: vec![
                     PipelineStepConfig::backend_from_typed(
                         "fetch".to_owned(),
@@ -3756,6 +3757,7 @@ fn build_pipeline_state() -> AppState {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 5000,
+                task_creation: Default::default(),
                 steps: vec![
                     PipelineStepConfig::backend_from_typed(
                         "s1".to_owned(),
@@ -3819,6 +3821,7 @@ fn build_pipeline_state() -> AppState {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 5000,
+                task_creation: Default::default(),
                 steps: vec![PipelineStepConfig::backend_from_typed(
                     "fail_step".to_owned(),
                     "mock",
@@ -4082,6 +4085,7 @@ async fn pipeline_elicitation_without_client_capability_is_a_32021_error() {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 30000,
+                task_creation: Default::default(),
                 steps: vec![PipelineStepConfig::Elicitation(
                     PipelineElicitationStepConfig {
                         id: "confirm".to_owned(),
@@ -4172,6 +4176,7 @@ async fn pipeline_elicitation_url_mode_emits_only_spec_fields() {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 30_000,
+                task_creation: Default::default(),
                 steps: vec![PipelineStepConfig::Elicitation(
                     PipelineElicitationStepConfig {
                         id: "complete_profile".to_owned(),
@@ -4448,6 +4453,7 @@ async fn a_missing_capability_refusal_runs_the_post_dispatch_gates() {
         "pipeline",
         PipelineBackendConfig {
             pipeline_timeout_ms: 30000,
+            task_creation: Default::default(),
             steps: vec![PipelineStepConfig::Elicitation(
                 PipelineElicitationStepConfig {
                     id: "confirm".to_owned(),
@@ -4505,6 +4511,7 @@ async fn a_resumed_pipeline_runs_the_post_dispatch_gates() {
         "pipeline",
         PipelineBackendConfig {
             pipeline_timeout_ms: 30000,
+            task_creation: Default::default(),
             steps: vec![
                 PipelineStepConfig::Elicitation(PipelineElicitationStepConfig {
                     id: "confirm".to_owned(),
@@ -4617,6 +4624,7 @@ fn elicitation_owner_binding_with_token(token: Option<&str>) -> BackendConfig {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 30000,
+                task_creation: Default::default(),
                 steps: vec![
                     PipelineStepConfig::Elicitation(PipelineElicitationStepConfig {
                         id: "confirm".to_owned(),
@@ -4944,6 +4952,7 @@ async fn a_resume_runs_with_the_capabilities_of_the_retry() {
         "pipeline",
         PipelineBackendConfig {
             pipeline_timeout_ms: 30000,
+            task_creation: Default::default(),
             steps: vec![ask("first"), ask("second")],
         },
     );
@@ -9351,6 +9360,7 @@ fn slow_pipeline_binding(delay_ms: u64) -> BackendConfig {
         "pipeline",
         PipelineBackendConfig {
             pipeline_timeout_ms: 30_000,
+            task_creation: Default::default(),
             steps: vec![PipelineStepConfig::backend_from_typed(
                 "wait".to_owned(),
                 "mock",
@@ -9730,6 +9740,7 @@ async fn tools_call_suspension_emits_input_required_result() {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 30000,
+                task_creation: Default::default(),
                 steps: vec![
                     PipelineStepConfig::backend_from_typed(
                         "fetch_data".to_owned(),
@@ -9895,6 +9906,7 @@ fn emitting_binding_with(name: &str, message: &str, delay_ms: u64) -> BackendCon
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 30000,
+                task_creation: Default::default(),
                 steps,
             },
         ),
@@ -10084,6 +10096,7 @@ async fn tools_call_non_emitting_tool_stays_inline_json() {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 30000,
+                task_creation: Default::default(),
                 steps: vec![PipelineStepConfig::backend_from_typed(
                     "only".to_owned(),
                     "mock",
@@ -10463,6 +10476,7 @@ async fn mrtr_resumption_completes_pipeline() {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 30000,
+                task_creation: Default::default(),
                 steps: vec![
                     PipelineStepConfig::Elicitation(PipelineElicitationStepConfig {
                         id: "confirm".to_owned(),
@@ -10629,6 +10643,7 @@ async fn mrtr_resumption_propagates_client_error_to_step_result() {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 30000,
+                task_creation: Default::default(),
                 steps: vec![
                     PipelineStepConfig::Elicitation(PipelineElicitationStepConfig {
                         id: "ask".to_owned(),
@@ -11049,6 +11064,7 @@ fn build_task_materialization_state() -> AppState {
             "pipeline",
             PipelineBackendConfig {
                 pipeline_timeout_ms: 30_000,
+                task_creation: Default::default(),
                 steps: vec![PipelineStepConfig::Elicitation(
                     PipelineElicitationStepConfig {
                         id: "confirm".to_owned(),
@@ -11271,6 +11287,18 @@ async fn materialized_tools_call_idempotency_replay_stays_flat() {
 /// `io.modelcontextprotocol/tasks` extension; the request also carries
 /// the elicitation client capability so the suspending pipeline can run.
 async fn tasks_tools_call(app: &Router, id: u64, tool: &str, declare_ext: bool) -> Value {
+    let (status, body) = tasks_tools_call_with_status(app, id, tool, declare_ext).await;
+    assert_eq!(status, StatusCode::OK, "tools/call non-200: {body}");
+    body
+}
+
+/// [`tasks_tools_call`], answering the HTTP status with the body.
+async fn tasks_tools_call_with_status(
+    app: &Router,
+    id: u64,
+    tool: &str,
+    declare_ext: bool,
+) -> (StatusCode, Value) {
     let mut caps = serde_json::json!({ "elicitation": {} });
     if declare_ext {
         caps["extensions"] = serde_json::json!({ "io.modelcontextprotocol/tasks": {} });
@@ -11296,8 +11324,7 @@ async fn tasks_tools_call(app: &Router, id: u64, tool: &str, declare_ext: bool) 
     let status = response.status();
     let body: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 64 * 1024).await.unwrap()).unwrap();
-    assert_eq!(status, StatusCode::OK, "tools/call non-200: {body}");
-    body
+    (status, body)
 }
 
 /// Poll `tasks/get` for `task_id` until a predicate holds or the
@@ -11368,22 +11395,24 @@ async fn task_capable_tool_with_extension_materializes_and_is_pollable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn task_capable_tool_without_extension_runs_synchronously() {
-    // SEP-2663 MUST-NOT: a client that did NOT declare the extension
-    // never receives a task — the same task-capable tool runs inline
-    // and returns a standard `resultType:"complete"` result.
+async fn task_required_tool_without_extension_is_refused() {
+    // SEP-2663: a client that did NOT declare the extension never receives
+    // a task, and a `required` tool runs only as one, so the call is
+    // refused with `-32021` naming the extension.
     let app = router(build_task_materialization_state(), "/health", "/mcp");
 
-    let body = tasks_tools_call(&app, 710, "async.mock", false).await;
-    assert_ne!(
-        body["result"]["resultType"], "task",
-        "no task without opt-in: {body}"
-    );
-    assert_eq!(body["result"]["resultType"], "complete");
-    assert!(body["result"].get("taskId").is_none());
+    let (status, body) = tasks_tools_call_with_status(&app, 710, "async.mock", false).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(
-        body["result"]["content"].is_array(),
-        "inline tool result: {body}"
+        body.get("result").is_none(),
+        "no result without opt-in: {body}"
+    );
+    assert_eq!(body["error"]["code"], -32021, "{body}");
+    assert!(
+        body["error"]["data"]["requiredCapabilities"]["extensions"]
+            ["io.modelcontextprotocol/tasks"]
+            .is_object(),
+        "{body}"
     );
 }
 
@@ -11457,6 +11486,99 @@ async fn input_required_task_surfaces_input_requests_and_resumes() {
         after["result"]["status"], "input_required",
         "resume advanced the task: {after}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pipeline_creates_its_task_when_the_first_input_is_answered() {
+    // `task_creation: after_first_input`: the call answers its input
+    // request inline, and the retry that answers it answers with the task,
+    // whose result reads the answer.
+    let binding: BackendConfig = serde_json::from_value(serde_json::json!({
+        "name": "async.after_input",
+        "description": "task-capable pipeline that asks for a name first",
+        "task_support": "required",
+        "backend": {
+            "kind": "pipeline",
+            "task_creation": "after_first_input",
+            "steps": [
+                {
+                    "kind": "elicitation",
+                    "id": "ask",
+                    "message": "Name?",
+                    "requested_schema": {
+                        "type": "object",
+                        "properties": { "name": { "type": "string" } },
+                        "required": ["name"]
+                    }
+                },
+                {
+                    "kind": "transform",
+                    "id": "done",
+                    "expression": "\"Hello \" + string(steps.ask.output.content.name)"
+                }
+            ]
+        }
+    }))
+    .expect("binding");
+    let app = router(
+        build_task_materialization_app_state(vec![binding], |_| {}),
+        "/health",
+        "/mcp",
+    );
+
+    let first = tasks_tools_call(&app, 900, "async.after_input", true).await;
+    assert_eq!(first["result"]["resultType"], "input_required", "{first}");
+    assert!(first["result"].get("taskId").is_none(), "{first}");
+    let token = first["result"]["inputRequests"]
+        .as_object()
+        .and_then(|requests| requests.keys().next().cloned())
+        .expect("an input request");
+    let request_state = first["result"]["requestState"]
+        .as_str()
+        .expect("requestState")
+        .to_owned();
+
+    let mut meta = tasks_meta_with_extension();
+    meta["io.modelcontextprotocol/clientCapabilities"]["elicitation"] = serde_json::json!({});
+    let retry = app
+        .clone()
+        .oneshot(mcp_post_with(
+            &[(SUBJECT_ID_HEADER, "user-1")],
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 901,
+                "method": "tools/call",
+                "params": {
+                    "name": "async.after_input",
+                    "arguments": {},
+                    "requestState": request_state,
+                    "inputResponses": {
+                        token: { "action": "accept", "content": { "name": "Ada" } }
+                    },
+                    "_meta": meta
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    let retry: Value =
+        serde_json::from_slice(&to_bytes(retry.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(retry["result"]["resultType"], "task", "{retry}");
+    assert!(retry["result"].get("requestState").is_none(), "{retry}");
+    assert!(retry["result"].get("inputRequests").is_none(), "{retry}");
+    let task_id = retry["result"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+
+    let done = poll_task_get(&app, 902, &task_id, |b| {
+        b["result"]["status"] == "completed"
+    })
+    .await;
+    let text = done["result"]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("Hello Ada"), "{done}");
 }
 
 /// Send one tasks-extension request as `user-1` and return its body.

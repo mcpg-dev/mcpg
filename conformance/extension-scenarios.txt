@@ -1,0 +1,9 @@
+# Extension scenarios of the pinned suite that `--requirements` does not
+# run. run.sh runs each one with --scenario --force after the requirement
+# set. A failing one fails the run unless expected-failures-<version>.txt
+# lists it.
+
+# SEP-2640 Skills (mcp.skills, fixture in ./skills).
+sep-2640-skills-directory
+sep-2640-skills-enumeration
+sep-2640-skills-manifest

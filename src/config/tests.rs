@@ -3408,6 +3408,7 @@ fn pipeline_binding_validates_in_app_config() {
                         "pipeline",
                         PipelineBackendConfig {
                             pipeline_timeout_ms: 10000,
+                            task_creation: Default::default(),
                             steps: vec![
                                 sample_mock_step("fetch"),
                                 PipelineStepConfig::Transform(PipelineTransformStepConfig {

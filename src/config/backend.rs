@@ -587,7 +587,33 @@ fn default_elicitation_timeout_ms() -> u64 {
 pub struct PipelineBackendConfig {
     #[serde(default = "default_pipeline_timeout_ms")]
     pub pipeline_timeout_ms: u64,
+    /// When a call of a task-supporting pipeline tool becomes its task, for
+    /// a client that declares the tasks extension.
+    #[serde(default, skip_serializing_if = "PipelineTaskCreation::is_immediate")]
+    pub task_creation: PipelineTaskCreation,
     pub steps: Vec<PipelineStepConfig>,
+}
+
+/// When a call of a task-supporting pipeline tool becomes a SEP-2663 task.
+#[derive(
+    Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineTaskCreation {
+    /// The call answers with the task; input the pipeline asks for is
+    /// requested on the task (`input_required`).
+    #[default]
+    Immediate,
+    /// The call answers the pipeline's first input request inline
+    /// (`InputRequiredResult`), and the retry that answers it answers with
+    /// the task. A pipeline that asks for no input runs inline.
+    AfterFirstInput,
+}
+
+impl PipelineTaskCreation {
+    fn is_immediate(&self) -> bool {
+        *self == Self::Immediate
+    }
 }
 
 /// A single step in an inline pipeline binding.
@@ -665,8 +691,9 @@ const ROOTS_UNSUPPORTED: &str = "MCP 2026-07-28 deprecates roots (`roots/list`);
 
 /// What to use instead of the MCP sampling feature.
 const SAMPLING_UNSUPPORTED: &str = "MCP 2026-07-28 deprecates sampling \
-     (`sampling/createMessage`); call the LLM provider through a backend step such as \
-     `anthropic_chat` or `openai_chat` (the `dev.mcpg.backend.llm.*` plugins)";
+     (`sampling/createMessage`); call the LLM provider's API with an `http` step, or \
+     serve the model as a tool of its own with an `anthropic_chat` or `openai_chat` \
+     binding (the `dev.mcpg.backend.llm.*` plugins cannot be pipeline steps)";
 
 /// Step kinds of MCP features the gateway does not serve, each with what
 /// to use instead. Refused by name, so such a step never falls through to

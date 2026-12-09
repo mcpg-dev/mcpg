@@ -125,7 +125,7 @@ config.
     url: "postgres://app:${cred://dev.mcpg.credential.vault-dynamic-db/orders}@db:5432/orders"
 
 # Pipeline step referencing an earlier step's output.
-  url: "https://api.example.com/items/${steps.lookup.id}"
+  url: "https://api.example.com/items/${steps.lookup.output.id}"
 ```
 
 ## Where it's implemented

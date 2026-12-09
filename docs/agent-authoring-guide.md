@@ -347,7 +347,13 @@ control steps (`elicitation`, `cel_gate`, `gather`, `progress`, …). See
   too long for interactive use).
 - **Long-running tools**: set `task_support: required` so a client
   that declares the `io.modelcontextprotocol/tasks` extension gets a
-  task (`resultType: "task"`) and polls `tasks/get`.
+  task (`resultType: "task"`) and polls `tasks/get`. A client that does
+  not declare it gets `-32021`; `task_support: optional` runs the call
+  inline for that client instead. A pipeline that asks for input before
+  its long work can set `task_creation: after_first_input`: the call
+  answers the input request inline, and the retry that answers it
+  answers with the task. An anonymous caller's task is bound to its
+  address, and its task id is the bearer of the task.
 
 ---
 
