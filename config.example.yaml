@@ -1066,6 +1066,7 @@ governance:
 #   # - id: dev.mcpg.identity.basic    # libmcpg_plugin_identity_basic.so   | users[], username_case=insensitive, resolution{}
 #   # - id: dev.mcpg.identity.mtls     # libmcpg_plugin_identity_mtls.so    | sources[] (xfcc|dn_string|custom_header), extraction{mode}, identities{}
 #   # - id: dev.mcpg.identity.workload # libmcpg_plugin_identity_workload.so| trust_domain, bundle{file|workload_api}, sources[], mode=trust|allowlist
+#   # - id: dev.mcpg.identity.wimse    # libmcpg_plugin_identity_wimse.so   | trust_domains[]{name, jwks}, audience{base_urls|values}, max_proof_lifetime_secs
 #
 #   # ────────────── CREDENTIAL ISSUERS (class: credential_issuer) ──────────────
 #   # Resolve `cred://<target>` references used by backends.
