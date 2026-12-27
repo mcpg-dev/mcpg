@@ -13,9 +13,11 @@
 # the pipeline's own releases arrive here through `workflow_run`, and the
 # `release` trigger serves releases published by hand.
 #
-# Publishing needs the repository variable OSS_CARGO_PUBLISH set 'true' and
-# the CARGO_REGISTRY_TOKEN secret; without them the run builds and packages
-# only.
+# Publishing needs the repository variable OSS_CARGO_PUBLISH set 'true';
+# without it the run builds and packages only. The publish authenticates by
+# crates.io trusted publishing (GitHub OIDC): the crate names this
+# repository, this file and the `release` environment as its publisher.
+# CARGO_REGISTRY_TOKEN, when set, is the fallback if the OIDC exchange fails.
 name: Publish crates.io suite
 on:
   workflow_run:
@@ -34,8 +36,7 @@ on:
         type: boolean
         default: false
 permissions:
-  # Attaching the suite archives to the release.
-  contents: write
+  contents: read
 concurrency:
   group: publish-crates-suite
   cancel-in-progress: false
@@ -46,11 +47,23 @@ jobs:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The trusted-publisher entry on crates.io names this environment.
+    environment: release
+    permissions:
+      contents: write # attaching the suite archives to the release
+      id-token: write # trusted publishing
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      # A short-lived crates.io token from the OIDC exchange. Only when the
+      # run can publish; a failed exchange falls back to the secret.
+      - name: crates.io trusted publishing
+        id: crates_auth
+        if: ${{ vars.OSS_CARGO_PUBLISH == 'true' && inputs.dry_run != true }}
+        continue-on-error: true
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9  # v1.0.6
       - name: Build, attach and publish
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates_auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           RELEASE_REF: ${{ github.event.workflow_run.head_branch }}

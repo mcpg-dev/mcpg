@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# Publish the model-context-protocol-gateway wheels to PyPI from published
-# release artifacts.
+# Build the model-context-protocol-gateway wheels for PyPI from published
+# release artifacts. The workflow uploads them with trusted publishing.
 #
 # Runs in the public mcpg repository, next to publish-npm-suite.sh and with
 # the same suite: every binary comes from a GitHub Release of its own
@@ -10,8 +10,7 @@
 # platform, each carrying the whole public suite.
 #
 #   VERSION     suite version; default: this repository's latest release
-#   DRY_RUN     true (default) = build + `twine check` only; false = upload
-#   PYPI_TOKEN  upload token (never printed); required when DRY_RUN=false
+#   OUT_DIR     output root; the wheels land in $OUT_DIR/wheels
 #
 # All six platforms are required: a missing sibling asset fails the publish
 # rather than shipping a wheel that silently lacks a binary.
@@ -19,7 +18,6 @@
 set -euo pipefail
 
 ORG="mcpg-dev"
-DRY_RUN="${DRY_RUN:-true}"
 OUT_DIR="${OUT_DIR:-$PWD/dist-pypi}"
 BUILD_WHEELS=".github/pypi/build_wheels.py"
 
@@ -113,13 +111,4 @@ wheels=("$OUT_DIR"/wheels/*.whl)
   || { echo "::error::built ${#wheels[@]} wheel(s), expected ${#TRIPLES[@]}"; exit 1; }
 
 twine check "${wheels[@]}"
-if [ "$DRY_RUN" = "false" ]; then
-  [ -n "${PYPI_TOKEN:-}" ] || { echo "::error::PYPI_TOKEN is required to upload"; exit 1; }
-  # pypi.org answers an already-uploaded file as a duplicate, so a re-run
-  # finishes a partial set instead of failing on what already landed.
-  TWINE_USERNAME="__token__" TWINE_PASSWORD="$PYPI_TOKEN" \
-    twine upload --non-interactive --skip-existing "${wheels[@]}"
-  echo "[pypi] published model-context-protocol-gateway ${VERSION} (${#wheels[@]} wheels)"
-else
-  echo "[pypi] DRY_RUN — built ${#wheels[@]} wheel(s) for ${VERSION}"
-fi
+echo "[pypi] built ${#wheels[@]} wheel(s) for ${VERSION}"

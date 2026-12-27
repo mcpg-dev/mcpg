@@ -14,7 +14,9 @@
 #                 `rc` for 0.1.0-rc.2, `latest` for 0.1.0)
 #   DRY_RUN       true (default) = assemble + `npm pack` only; false = publish
 #
-# Auth comes from the ambient npm config (NODE_AUTH_TOKEN via setup-node).
+# Auth: npm trusted publishing (GitHub OIDC), else the ambient npm config
+# (NODE_AUTH_TOKEN via setup-node). An OIDC credential covers `npm publish`
+# only, so every dist-tag a release needs rides on the publish itself.
 # All six platforms are required: a missing sibling asset fails the publish
 # rather than shipping a package that silently lacks a binary.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -140,14 +142,23 @@ publish_one() { # <pkg-dir> <name>
           return 1 ;;
       esac
     fi
-    ( cd "$dir" && npm publish --tag "$NPM_DIST_TAG" --access public --provenance )
     # A prerelease takes `latest` only while the package has no stable
     # version: `npm install <name>` must resolve the newest release until GA,
     # and a stable release once one exists.
-    local tags="$NPM_DIST_TAG"
+    local tag="$NPM_DIST_TAG" tags="$NPM_DIST_TAG"
     if [ "$NPM_DIST_TAG" != "latest" ] && ! has_stable "$name"; then
-      npm dist-tag add "${name}@${VERSION}" latest
-      tags="${tags}, latest"
+      tag="latest"
+    fi
+    ( cd "$dir" && npm publish --tag "$tag" --access public --provenance )
+    if [ "$tag" != "$NPM_DIST_TAG" ]; then
+      # The channel tag needs a token; without one `latest` already
+      # resolves this version.
+      if npm dist-tag add "${name}@${VERSION}" "$NPM_DIST_TAG" >/dev/null 2>&1; then
+        tags="${NPM_DIST_TAG}, latest"
+      else
+        echo "::warning::${name}@${VERSION}: dist-tag ${NPM_DIST_TAG} not set (no token for dist-tag); latest points at it"
+        tags="latest"
+      fi
     fi
     echo "[suite] published ${name}@${VERSION} (dist-tags ${tags})"
   else

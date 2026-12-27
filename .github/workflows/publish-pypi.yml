@@ -11,8 +11,10 @@
 # the pipeline's own releases arrive here through `workflow_run`, and the
 # `release` trigger serves releases published by hand.
 #
-# Publishing needs the repository variable OSS_PYPI_PUBLISH set 'true' and
-# the PYPI_TOKEN secret; without them the run builds and checks only.
+# Publishing needs the repository variable OSS_PYPI_PUBLISH set 'true';
+# without it the run builds and checks only. The upload authenticates by
+# PyPI trusted publishing (GitHub OIDC): the project names this repository,
+# this file and the `release` environment as its publisher.
 name: Publish PyPI suite
 on:
   workflow_run:
@@ -42,6 +44,11 @@ jobs:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The trusted-publisher entry on PyPI names this environment.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # trusted publishing + attestations
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Install twine
@@ -59,9 +66,9 @@ jobs:
           rustup component add llvm-tools
           host="$(rustc -vV | sed -n 's/^host: //p')"
           echo "LLVM_STRIP=$(rustc --print sysroot)/lib/rustlib/${host}/bin/llvm-strip" >> "$GITHUB_ENV"
-      - name: Build + publish
+      - name: Build + check
+        id: build
         env:
-          PYPI_TOKEN: ${{ secrets.PYPI_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           RELEASE_REF: ${{ github.event.workflow_run.head_branch }}
@@ -73,15 +80,28 @@ jobs:
             VERSION="${RELEASE_REF#v}"
           fi
           export VERSION
-          DRY=true
-          if [ "${{ vars.OSS_PYPI_PUBLISH }}" = "true" ] \
-            && [ -n "${PYPI_TOKEN:-}" ] \
+          bash .github/scripts/publish-pypi-suite.sh
+          # A channel that never publishes wheels (canary, nightly) ends the
+          # script with no wheels, and the upload action fails on an empty
+          # directory.
+          shopt -s nullglob
+          wheels=(dist-pypi/wheels/*.whl)
+          if [ "${#wheels[@]}" -eq 0 ]; then
+            echo "::notice::no wheels for this version; nothing to upload"
+          elif [ "${{ vars.OSS_PYPI_PUBLISH }}" = "true" ] \
             && [ "${{ inputs.dry_run }}" != "true" ]; then
-            DRY=false
+            echo "upload=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::dry run (gates unset or dry_run requested)"
+            echo "::notice::dry run (gate unset or dry_run requested)"
           fi
-          DRY_RUN="$DRY" bash .github/scripts/publish-pypi-suite.sh
+      # skip-existing: a re-run finishes a partial set instead of failing on
+      # the files that already landed.
+      - name: Upload to PyPI
+        if: ${{ steps.build.outputs.upload == 'true' }}
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          packages-dir: dist-pypi/wheels/
+          skip-existing: true
       - name: Upload wheels (inspection)
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1

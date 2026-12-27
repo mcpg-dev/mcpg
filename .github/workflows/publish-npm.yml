@@ -11,8 +11,11 @@
 # the pipeline's own releases arrive here through `workflow_run`, and the
 # `release` trigger serves releases published by hand.
 #
-# Publishing needs the repository variable OSS_NPM_PUBLISH set 'true' and
-# the NPM_TOKEN secret; without them the run assembles and dry-packs only.
+# Publishing needs the repository variable OSS_NPM_PUBLISH set 'true';
+# without it the run assembles and dry-packs only. npm authenticates the
+# publish by trusted publishing (GitHub OIDC): every package names this
+# repository, this file and the `release` environment as its publisher.
+# NPM_TOKEN, when set, is the fallback npm uses if the OIDC exchange fails.
 
 name: Publish npm suite
 
@@ -35,7 +38,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write # npm --provenance
 
 concurrency:
   group: publish-npm-suite
@@ -48,6 +50,11 @@ jobs:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The trusted-publisher entries on npm name this environment.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # trusted publishing + provenance
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
@@ -55,6 +62,13 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
           scope: "@mcpg-dev"
+      # Trusted publishing needs npm >= 11.5.1 and Node >= 22.14; `22`
+      # resolves to the newest 22.x.
+      - name: npm with trusted publishing
+        run: |
+          set -euo pipefail
+          npm install -g npm@^11.5.1
+          echo "node $(node --version), npm $(npm --version)"
       - name: Assemble + publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -71,7 +85,6 @@ jobs:
           export VERSION
           DRY=true
           if [ "${{ vars.OSS_NPM_PUBLISH }}" = "true" ] \
-            && [ -n "${NODE_AUTH_TOKEN:-}" ] \
             && [ "${{ inputs.dry_run }}" != "true" ]; then
             DRY=false
           else
