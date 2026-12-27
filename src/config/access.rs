@@ -262,9 +262,10 @@ pub struct AuthorizationServerConfig {
     /// spend it; the budget refills continuously and a full minute's
     /// worth may arrive at once. While it is spent, requests from that
     /// address are answered `429` with `Retry-After` and the OAuth error
-    /// `temporarily_unavailable`. The client IP is the first
-    /// `X-Forwarded-For` hop when `gateway.server.trust_proxy_ip` is set,
-    /// else the connection's peer, so behind a proxy without
+    /// `temporarily_unavailable`. The client IP is the `X-Forwarded-For`
+    /// entry that `gateway.server.trusted_proxy_hops` selects when
+    /// `gateway.server.trust_proxy_ip` is set, else the connection's peer,
+    /// so behind a proxy without
     /// `trust_proxy_ip` every client shares one budget. Clients behind one
     /// egress address — a NAT, or a hosted MCP client calling from its
     /// own servers — also share it. `0` disables the limit. Each replica

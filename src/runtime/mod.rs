@@ -376,8 +376,9 @@ pub struct RequestContext {
     /// tool.
     #[serde(skip)]
     pub(crate) realtime_admission: bool,
-    /// The caller's address: the first `X-Forwarded-For` hop when
-    /// `server.trust_proxy_ip` is set, else the transport peer. `None` for
+    /// The caller's address: the `X-Forwarded-For` entry
+    /// `server.trusted_proxy_hops` selects when `server.trust_proxy_ip` is
+    /// set, else the transport peer. `None` for
     /// a transport without a peer address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_ip: Option<std::net::IpAddr>,

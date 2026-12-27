@@ -1286,7 +1286,7 @@
         },
         "rate_limit_per_min": {
           "default": 120,
-          "description": "Refused token requests allowed per minute from one client IP address at `POST /oauth/token`, which `POST /oauth/revoke` shares. Every request takes from the budget and a successful redemption gives it back, so only refused requests (a bad assertion or client credential, an unknown client) spend it; the budget refills continuously and a full minute's worth may arrive at once. While it is spent, requests from that address are answered `429` with `Retry-After` and the OAuth error `temporarily_unavailable`. The client IP is the first `X-Forwarded-For` hop when `gateway.server.trust_proxy_ip` is set, else the connection's peer, so behind a proxy without `trust_proxy_ip` every client shares one budget. Clients behind one egress address — a NAT, or a hosted MCP client calling from its own servers — also share it. `0` disables the limit. Each replica counts its own requests, as for `gateway.server.anonymous_rate_limit_per_min`.",
+          "description": "Refused token requests allowed per minute from one client IP address at `POST /oauth/token`, which `POST /oauth/revoke` shares. Every request takes from the budget and a successful redemption gives it back, so only refused requests (a bad assertion or client credential, an unknown client) spend it; the budget refills continuously and a full minute's worth may arrive at once. While it is spent, requests from that address are answered `429` with `Retry-After` and the OAuth error `temporarily_unavailable`. The client IP is the `X-Forwarded-For` entry that `gateway.server.trusted_proxy_hops` selects when `gateway.server.trust_proxy_ip` is set, else the connection's peer, so behind a proxy without `trust_proxy_ip` every client shares one budget. Clients behind one egress address — a NAT, or a hosted MCP client calling from its own servers — also share it. `0` disables the limit. Each replica counts its own requests, as for `gateway.server.anonymous_rate_limit_per_min`.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -4494,7 +4494,8 @@
             "tls": null,
             "transport": "http",
             "trust_proxy_ip": false,
-            "trust_subject_header": false
+            "trust_subject_header": false,
+            "trusted_proxy_hops": 1
           },
           "description": "Listener configuration — bind address, transport mode (HTTP / stdio), TLS, allowed origins, and per-request timeouts. The block is mandatory in practice (the listener won't bind without `bind_address`) but defaults to a localhost dev-mode shape so out-of-the-box `mcpg` boots without any config."
         }
@@ -8383,13 +8384,20 @@
         },
         "trust_proxy_ip": {
           "default": false,
-          "description": "Trust the headers a fronting proxy sets: the first `X-Forwarded-For` hop is the client IP of the anonymous rate limit and of the embedded authorization server's per-IP budgets (`/oauth/token`, `/oauth/revoke` and the sign-in pages), and the first `X-Forwarded-Host` is the host that selects the protected resource identifier in the resource metadata and in the `WWW-Authenticate` challenge. Set ONLY when a trusted reverse proxy / edge fronts this gateway (the managed-cloud Envoy edge does) — the headers are spoofable otherwise. When false (default) the TCP peer address and the `Host` header are used.",
+          "description": "Take the client IP from `X-Forwarded-For` and the host a request arrived on from `X-Forwarded-Host`, from the entry that `trusted_proxy_hops` selects. The client IP keys the anonymous rate limit and the embedded authorization server's per-IP budgets (`/oauth/token`, `/oauth/revoke` and the sign-in pages), and it is the address a tool gate such as `ip-allowlist` decides on. The host selects the protected resource identifier in the resource metadata and in the `WWW-Authenticate` challenge. Set it ONLY when a reverse proxy that you run fronts this gateway and is the only way to reach it. When false (default), and when the selected entry is missing or is not an address, the TCP peer address and the `Host` header are used.",
           "type": "boolean"
         },
         "trust_subject_header": {
           "default": false,
           "description": "Trust the `x-mcpg-subject-id` request header as a header-asserted identity. The header carries no proof of who the caller is, so when false (default) it is IGNORED and such requests resolve to Anonymous — only a verified credential (OIDC/JWKS/identity plugin) yields a non-anonymous principal. Set true ONLY behind a trusted upstream that authenticates the caller and injects this header.",
           "type": "boolean"
+        },
+        "trusted_proxy_hops": {
+          "default": 1,
+          "description": "How many reverse proxies you run in front of this gateway, each of which appends the address it got the request from to `X-Forwarded-For`. The client IP is that entry counted from the right: `1` (default) is the last one, `2` the one before it. Count a proxy that passes the header on unchanged as none. All `X-Forwarded-For` lines of a request count as one list. Read only with `trust_proxy_ip`; must be at least 1.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "tunnel": {
           "anyOf": [
@@ -10742,7 +10750,8 @@
           "tls": null,
           "transport": "http",
           "trust_proxy_ip": false,
-          "trust_subject_header": false
+          "trust_subject_header": false,
+          "trusted_proxy_hops": 1
         }
       },
       "description": "`gateway:` umbrella — the binary's network face: listener (`server`), admin surface (`admin`), Control Plane attachment (`control_plane`)."

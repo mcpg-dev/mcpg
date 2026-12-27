@@ -243,9 +243,9 @@ fn admit<'a>(
     else {
         return Err(ErrorPage::not_offered());
     };
-    let trust_proxy = config.gateway.server.trust_proxy_ip;
+    let settings = &config.gateway.server;
     // An HTTP/2 request names its host in the URI rather than a header.
-    let host = request_host(headers, trust_proxy).or_else(|| {
+    let host = request_host(headers, settings.trusted_hops()).or_else(|| {
         uri.authority()
             .map(|authority| authority.as_str().to_owned())
     });
@@ -255,8 +255,8 @@ fn admit<'a>(
     let per_min = server.interactive_settings().rate_limit_per_min;
     if per_min > 0
         && let Some(ip) = crate::transports::anon_limit::client_ip(
-            trust_proxy,
-            headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+            settings,
+            headers,
             peer.map(|ext| ext.0.0.ip()),
         )
         && crate::transports::anon_limit::OAUTH_BROWSER

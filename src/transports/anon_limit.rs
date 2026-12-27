@@ -61,24 +61,59 @@ pub static OAUTH_TOKEN: LazyLock<IpRateLimiter> = LazyLock::new(IpRateLimiter::d
 /// (`governance.access.authorization_server.interactive.rate_limit_per_min`).
 pub static OAUTH_BROWSER: LazyLock<IpRateLimiter> = LazyLock::new(IpRateLimiter::default);
 
-/// Resolve the client IP for limiting: the first `X-Forwarded-For` hop when
-/// the operator trusts the fronting proxy (`server.trust_proxy_ip`), else the
-/// transport peer. `None` when the source is unattributable (no trusted XFF
-/// and no `ConnectInfo` — an in-process test, or a transport that didn't
-/// stamp the peer): the caller SKIPS limiting then, because lumping every
-/// unattributable caller into one shared bucket would collectively throttle
-/// them on each other's traffic — worse than not limiting at all. Both real
-/// serve paths always stamp the peer, so production traffic is always
-/// attributable.
-pub fn client_ip(trust_proxy: bool, xff: Option<&str>, peer: Option<IpAddr>) -> Option<IpAddr> {
-    if trust_proxy
-        && let Some(xff) = xff
-        && let Some(first) = xff.split(',').next()
-        && let Ok(ip) = first.trim().parse::<IpAddr>()
-    {
-        return Some(ip);
-    }
-    peer
+/// The client IP of a request, for limiting and for the tool gates: the
+/// `X-Forwarded-For` entry `server.trusted_proxy_hops` selects when
+/// `server.trust_proxy_ip` is set, else the transport peer. `None` when the
+/// source is unattributable (no trusted entry and no `ConnectInfo` — an
+/// in-process test, or a transport that didn't stamp the peer): the caller
+/// SKIPS limiting then, because lumping every unattributable caller into one
+/// shared bucket would collectively throttle them on each other's traffic —
+/// worse than not limiting at all. Both real serve paths always stamp the
+/// peer, so production traffic is always attributable.
+pub fn client_ip(
+    server: &crate::config::ServerConfig,
+    headers: &axum::http::HeaderMap,
+    peer: Option<IpAddr>,
+) -> Option<IpAddr> {
+    forwarded_entry(headers, "x-forwarded-for", server.trusted_hops())
+        .and_then(parse_address)
+        .or(peer)
+        .map(|ip| ip.to_canonical())
+}
+
+/// The `trusted_hops`-th entry from the right of a comma-separated header
+/// that proxies append to; its lines count as one list (RFC 9110 §5.3).
+/// `None` when `trusted_hops` is 0, when the list has fewer entries, and
+/// when the entry is empty or not UTF-8.
+pub(crate) fn forwarded_entry<'a>(
+    headers: &'a axum::http::HeaderMap,
+    name: &str,
+    trusted_hops: usize,
+) -> Option<&'a str> {
+    let from_the_right = trusted_hops.checked_sub(1)?;
+    let entry = headers
+        .get_all(name)
+        .iter()
+        .rev()
+        .flat_map(|line| line.as_bytes().rsplit(|byte| *byte == b','))
+        .nth(from_the_right)?;
+    let entry = std::str::from_utf8(entry).ok()?.trim();
+    (!entry.is_empty()).then_some(entry)
+}
+
+/// An address as proxies write it: bare, in brackets, or with a port.
+fn parse_address(entry: &str) -> Option<IpAddr> {
+    entry
+        .parse()
+        .ok()
+        .or_else(|| {
+            let addr = entry.parse::<std::net::SocketAddr>().ok()?;
+            Some(addr.ip())
+        })
+        .or_else(|| {
+            let inner = entry.strip_prefix('[')?.strip_suffix(']')?;
+            inner.parse().ok().filter(IpAddr::is_ipv6)
+        })
 }
 
 /// Take one token for `ip` from the anonymous `/mcp` budget, a bucket
@@ -302,21 +337,54 @@ mod tests {
     }
 
     #[test]
-    fn xff_used_only_when_trusted() {
-        let xff = Some("203.0.113.7, 10.0.0.1");
+    fn the_client_ip_follows_the_proxy_settings() {
+        let resolve = |trust: bool, hops: u32, lines: &[&'static str], peer| {
+            let server = crate::config::ServerConfig {
+                trust_proxy_ip: trust,
+                trusted_proxy_hops: hops,
+                ..Default::default()
+            };
+            let mut headers = axum::http::HeaderMap::new();
+            for line in lines {
+                headers.append(
+                    "x-forwarded-for",
+                    axum::http::HeaderValue::from_static(line),
+                );
+            }
+            client_ip(&server, &headers, peer)
+        };
+        let addr = |s: &str| Some(s.parse::<IpAddr>().unwrap());
         let peer = Some(ip(1, 7));
+
+        assert_eq!(resolve(false, 1, &["203.0.113.7"], peer), peer, "untrusted");
         assert_eq!(
-            client_ip(false, xff, peer),
-            Some(ip(1, 7)),
-            "ignore XFF untrusted"
+            resolve(true, 1, &["192.0.2.1, 203.0.113.7"], peer),
+            addr("203.0.113.7")
         );
         assert_eq!(
-            client_ip(true, xff, peer),
-            Some("203.0.113.7".parse::<IpAddr>().unwrap())
+            resolve(true, 1, &["192.0.2.1", "203.0.113.7"], peer),
+            addr("203.0.113.7"),
+            "header lines are one list"
         );
-        assert_eq!(client_ip(true, None, peer), Some(ip(1, 7)), "no XFF → peer");
         assert_eq!(
-            client_ip(true, None, None),
+            resolve(true, 2, &["192.0.2.1, 203.0.113.7, 10.0.0.1"], peer),
+            addr("203.0.113.7")
+        );
+        for unreadable in ["203.0.113.7, ", "203.0.113.7, unknown"] {
+            assert_eq!(resolve(true, 1, &[unreadable], peer), peer);
+        }
+        for (written, meant) in [
+            ("203.0.113.7:4711", "203.0.113.7"),
+            ("[2001:db8::7]:4711", "2001:db8::7"),
+            ("[2001:db8::7]", "2001:db8::7"),
+            ("::ffff:203.0.113.7", "203.0.113.7"),
+        ] {
+            assert_eq!(resolve(true, 1, &[written], peer), addr(meant), "{written}");
+        }
+        assert_eq!(resolve(true, 2, &["203.0.113.7"], peer), peer, "too short");
+        assert_eq!(resolve(true, 1, &[], peer), peer, "no header");
+        assert_eq!(
+            resolve(true, 1, &[], None),
             None,
             "unattributable source → caller skips limiting"
         );

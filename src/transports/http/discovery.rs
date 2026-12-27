@@ -361,7 +361,7 @@ pub(crate) async fn oauth_protected_resource_handler(
     if auth_servers.is_empty() {
         auth_servers = derive_authorization_servers(&config.governance.access);
     }
-    let host = super::request_host(&headers, config.gateway.server.trust_proxy_ip);
+    let host = super::request_host(&headers, config.gateway.server.trusted_hops());
     // A refresh token is the client's concern, not the resource's, so the
     // resource does not list `offline_access`.
     let scopes_supported: Vec<&str> = rm
@@ -1005,8 +1005,8 @@ pub(crate) async fn oauth_token_handler(
     let per_min = server.rate_limit_per_min();
     let limited_ip = if per_min > 0 {
         crate::transports::anon_limit::client_ip(
-            state.config.load().gateway.server.trust_proxy_ip,
-            headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+            &state.config.load().gateway.server,
+            &headers,
             peer.map(|ext| ext.0.0.ip()),
         )
     } else {
@@ -1095,8 +1095,8 @@ pub(crate) async fn oauth_revoke_handler(
     let per_min = server.rate_limit_per_min();
     let limited_ip = if per_min > 0 {
         crate::transports::anon_limit::client_ip(
-            state.config.load().gateway.server.trust_proxy_ip,
-            headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()),
+            &state.config.load().gateway.server,
+            &headers,
             peer.map(|ext| ext.0.0.ip()),
         )
     } else {

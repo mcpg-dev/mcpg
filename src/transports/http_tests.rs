@@ -486,6 +486,30 @@ async fn build_request_context_preserves_upstream_request_id_and_header_identity
     ));
 }
 
+#[test]
+fn identity_plugins_get_all_lines_of_a_header_or_none() {
+    use super::identity::identity_header_pairs;
+
+    let name = HeaderName::from_static("x-forwarded-client-cert");
+    let pair = |n: &str, v: &str| (n.to_owned(), v.to_owned());
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-api-key", HeaderValue::from_static("k"));
+    headers.append(&name, HeaderValue::from_static("Hash=a"));
+    headers.append(&name, HeaderValue::from_static("Hash=b"));
+    assert_eq!(
+        identity_header_pairs(&headers),
+        [
+            pair("x-api-key", "k"),
+            pair(name.as_str(), "Hash=a"),
+            pair(name.as_str(), "Hash=b"),
+        ]
+    );
+
+    headers.append(&name, HeaderValue::from_bytes(b"Subject=\xc3\xa9").unwrap());
+    assert_eq!(identity_header_pairs(&headers), [pair("x-api-key", "k")]);
+}
+
 #[tokio::test]
 async fn subject_header_is_ignored_when_untrusted() {
     // H-4/H-6: by default (`server.trust_subject_header = false`) the
@@ -2011,6 +2035,7 @@ async fn mcp_origin_is_rejected_when_not_allowed() {
                 anonymous_rate_limit_per_min: 0, // tests opt out of the anon limiter unless exercising it
                 anonymous_rate_limit_burst: 0,
                 trust_proxy_ip: false,
+                trusted_proxy_hops: 1,
                 trust_subject_header: false,
                 cors: None,
                 canonical_url: None,
@@ -5510,10 +5535,29 @@ async fn prm_resource_follows_the_request_host() {
         served(
             prm(true),
             Some("gateway.example.com"),
-            Some("mcp.acme.example, edge.internal")
+            Some("unlisted.example, mcp.acme.example")
         )
         .await,
         "https://mcp.acme.example/mcp"
+    );
+    assert_eq!(
+        served(
+            prm(true),
+            Some("gateway.example.com"),
+            Some("mcp.acme.example, gateway.example.com")
+        )
+        .await,
+        "https://gateway.example.com/mcp"
+    );
+    // Any value selects a configured identifier, and is never served itself.
+    assert_eq!(
+        served(
+            prm(true),
+            Some("gateway.example.com"),
+            Some("unlisted.example")
+        )
+        .await,
+        "https://gateway.example.com/mcp"
     );
 }
 
@@ -12304,6 +12348,29 @@ async fn anonymous_mcp_is_rate_limited_per_ip_and_header_asserted_is_also_limite
         resp.status(),
         StatusCode::TOO_MANY_REQUESTS,
         "header-asserted traffic is below Verified and must still be anon-limited"
+    );
+}
+
+/// The budget follows the entry the proxy in front wrote, whatever stands
+/// left of it.
+#[tokio::test]
+async fn the_anonymous_budget_is_keyed_on_the_trusted_entry() {
+    let app = router(build_anon_limited_state(60, 1, true), "/health", "/mcp");
+    let status = |xff: &'static str| {
+        let app = app.clone();
+        async move { app.oneshot(anon_post(xff, None)).await.unwrap().status() }
+    };
+    assert_ne!(
+        status("192.0.2.61, 198.51.100.61").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        status("192.0.2.62, 198.51.100.61").await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_ne!(
+        status("192.0.2.61, 198.51.100.62").await,
+        StatusCode::TOO_MANY_REQUESTS
     );
 }
 

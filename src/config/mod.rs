@@ -770,6 +770,12 @@ impl AppConfig {
         if let Some(ref tls) = server.tls {
             tls.validate()?;
         }
+        if server.trusted_proxy_hops == 0 {
+            anyhow::bail!(
+                "server.trusted_proxy_hops must be at least 1; to use the TCP peer address, \
+                 set server.trust_proxy_ip to false"
+            );
+        }
         if let Some(ref aauth) = server.aauth_resource_metadata {
             aauth.validate()?;
         }

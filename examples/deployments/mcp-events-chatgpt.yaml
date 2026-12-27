@@ -36,8 +36,8 @@ gateway:
     health_path: "/health"
     allowed_origins:
       - "https://events.acme.example"
-    # TLS ends at the proxy in front. It must replace any client-sent
-    # X-Forwarded-For and X-Forwarded-Host, and be the only way to port 8787.
+    # TLS ends at the proxy in front. It must add the client's address to
+    # X-Forwarded-For, set X-Forwarded-Host, and be the only way to port 8787.
     trust_proxy_ip: true
     # Other hosts are redirected here, so the gateway advertises one
     # resource identity.

@@ -101,18 +101,29 @@ pub struct ServerConfig {
     /// Burst allowance for `anonymous_rate_limit_per_min`.
     #[serde(default = "default_anonymous_rate_limit_burst")]
     pub anonymous_rate_limit_burst: u32,
-    /// Trust the headers a fronting proxy sets: the first `X-Forwarded-For`
-    /// hop is the client IP of the anonymous rate limit and of the embedded
-    /// authorization server's per-IP budgets (`/oauth/token`,
-    /// `/oauth/revoke` and the sign-in pages), and the
-    /// first `X-Forwarded-Host` is the host that selects the protected
-    /// resource identifier in the resource metadata and in the
-    /// `WWW-Authenticate` challenge. Set ONLY when a trusted reverse proxy /
-    /// edge fronts this gateway (the managed-cloud Envoy edge does) — the
-    /// headers are spoofable otherwise. When false (default) the TCP peer
-    /// address and the `Host` header are used.
+    /// Take the client IP from `X-Forwarded-For` and the host a request
+    /// arrived on from `X-Forwarded-Host`, from the entry that
+    /// `trusted_proxy_hops` selects. The client IP keys the anonymous rate
+    /// limit and the embedded authorization server's per-IP budgets
+    /// (`/oauth/token`, `/oauth/revoke` and the sign-in pages), and it is
+    /// the address a tool gate such as `ip-allowlist` decides on. The host
+    /// selects the protected resource identifier in the resource metadata
+    /// and in the `WWW-Authenticate` challenge. Set it ONLY when a reverse
+    /// proxy that you run fronts this gateway and is the only way to reach
+    /// it. When false (default), and when the selected entry is missing or
+    /// is not an address, the TCP peer address and the `Host` header are
+    /// used.
     #[serde(default)]
     pub trust_proxy_ip: bool,
+    /// How many reverse proxies you run in front of this gateway, each of
+    /// which appends the address it got the request from to
+    /// `X-Forwarded-For`. The client IP is that entry counted from the
+    /// right: `1` (default) is the last one, `2` the one before it. Count a
+    /// proxy that passes the header on unchanged as none. All
+    /// `X-Forwarded-For` lines of a request count as one list. Read only
+    /// with `trust_proxy_ip`; must be at least 1.
+    #[serde(default = "default_trusted_proxy_hops")]
+    pub trusted_proxy_hops: u32,
     /// Trust the `x-mcpg-subject-id` request header as a header-asserted
     /// identity. The header carries no proof of who the caller is, so when
     /// false (default) it is IGNORED and such requests resolve to Anonymous —
@@ -297,6 +308,7 @@ impl Default for ServerConfig {
             anonymous_rate_limit_per_min: default_anonymous_rate_limit_per_min(),
             anonymous_rate_limit_burst: default_anonymous_rate_limit_burst(),
             trust_proxy_ip: false,
+            trusted_proxy_hops: default_trusted_proxy_hops(),
             trust_subject_header: false,
             cors: None,
             canonical_url: None,
@@ -316,6 +328,18 @@ impl Default for ServerConfig {
             transports: Vec::new(),
             allow_private_backends: false,
             health_check: HealthCheckConfig::default(),
+        }
+    }
+}
+
+impl ServerConfig {
+    /// The `X-Forwarded-For` and `X-Forwarded-Host` entry, counted from the
+    /// right, that the gateway reads; 0 when the headers are not trusted.
+    pub fn trusted_hops(&self) -> usize {
+        if self.trust_proxy_ip {
+            self.trusted_proxy_hops as usize
+        } else {
+            0
         }
     }
 }
@@ -886,6 +910,10 @@ fn default_anonymous_rate_limit_per_min() -> u32 {
 
 fn default_anonymous_rate_limit_burst() -> u32 {
     100
+}
+
+fn default_trusted_proxy_hops() -> u32 {
+    1
 }
 
 #[cfg(test)]

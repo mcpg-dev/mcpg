@@ -523,6 +523,28 @@ pub(crate) async fn build_request_context(
     Ok((ctx, origin))
 }
 
+/// The request headers as the identity plugins get them. A header with a line
+/// that is not visible ASCII is left out with all its lines: the position of a
+/// line has a meaning, so the plugins get the whole header or none of it.
+pub(super) fn identity_header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .keys()
+        .filter_map(|name| {
+            headers
+                .get_all(name)
+                .iter()
+                .map(|value| {
+                    value
+                        .to_str()
+                        .map(|v| (name.as_str().to_owned(), v.to_owned()))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+        })
+        .flatten()
+        .collect()
+}
+
 /// Run identity plugin chain and upgrade identity if a plugin resolves.
 ///
 /// Called after the hardcoded identity cascade. If the plugin registry has
@@ -541,14 +563,7 @@ async fn enrich_identity_via_plugins(
         return Ok(ctx);
     }
 
-    // Convert HeaderMap to plugin-friendly (String, String) pairs
-    let mut header_pairs: Vec<(String, String)> = Vec::with_capacity(headers.len());
-    header_pairs.extend(headers.iter().filter_map(|(name, value)| {
-        value
-            .to_str()
-            .ok()
-            .map(|v| (name.as_str().to_owned(), v.to_owned()))
-    }));
+    let header_pairs = identity_header_pairs(headers);
 
     // Protocol 1.1: thread `RequestMetadata` (including TLS info,
     // when the gateway terminates mTLS) through to the identity

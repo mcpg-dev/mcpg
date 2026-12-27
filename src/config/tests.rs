@@ -498,6 +498,7 @@ fn validate_rejects_invalid_health_path() {
                 anonymous_rate_limit_per_min: 0, // tests opt out of the anon limiter unless exercising it
                 anonymous_rate_limit_burst: 0,
                 trust_proxy_ip: false,
+                trusted_proxy_hops: 1,
                 trust_subject_header: false,
                 cors: None,
                 canonical_url: None,
@@ -729,6 +730,7 @@ fn validate_rejects_invalid_mcp_path() {
                 anonymous_rate_limit_per_min: 0, // tests opt out of the anon limiter unless exercising it
                 anonymous_rate_limit_burst: 0,
                 trust_proxy_ip: false,
+                trusted_proxy_hops: 1,
                 trust_subject_header: false,
                 cors: None,
                 canonical_url: None,
@@ -781,6 +783,7 @@ fn validate_rejects_empty_allowed_origin() {
                 anonymous_rate_limit_per_min: 0, // tests opt out of the anon limiter unless exercising it
                 anonymous_rate_limit_burst: 0,
                 trust_proxy_ip: false,
+                trusted_proxy_hops: 1,
                 trust_subject_header: false,
                 cors: None,
                 canonical_url: None,
@@ -833,6 +836,7 @@ fn validate_rejects_zero_session_idle_timeout() {
                 anonymous_rate_limit_per_min: 0, // tests opt out of the anon limiter unless exercising it
                 anonymous_rate_limit_burst: 0,
                 trust_proxy_ip: false,
+                trusted_proxy_hops: 1,
                 trust_subject_header: false,
                 cors: None,
                 canonical_url: None,
@@ -2786,6 +2790,22 @@ fn validate_holds_additional_resources_to_the_resource_rules() {
             "{bad:?} got: {err}"
         );
     }
+}
+
+#[test]
+fn the_trusted_proxy_hops_default_to_one_and_refuse_zero() {
+    let server = |yaml: &str| serde_yaml::from_str::<ServerConfig>(yaml).expect("server block");
+    assert_eq!(server("{}").trusted_hops(), 0);
+    assert_eq!(server("trust_proxy_ip: true").trusted_hops(), 1);
+    assert_eq!(
+        server("{ trust_proxy_ip: true, trusted_proxy_hops: 2 }").trusted_hops(),
+        2
+    );
+
+    let mut config = AppConfig::default();
+    config.gateway.server.trusted_proxy_hops = 0;
+    let refused = config.validate().expect_err("0 hops").to_string();
+    assert!(refused.contains("trusted_proxy_hops"), "{refused}");
 }
 
 /// The identifier published for a request is the one bound to the host

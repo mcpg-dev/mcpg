@@ -127,7 +127,6 @@ pub(crate) use response::INSUFFICIENT_SCOPE_HEADER;
 const REQUEST_ID_RESPONSE_HEADER: &str = "x-mcpg-request-id";
 const UPSTREAM_REQUEST_ID_HEADER: &str = "x-request-id";
 const SUBJECT_ID_HEADER: &str = "x-mcpg-subject-id";
-const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const JSON_ACCEPT: &str = "application/json";
 const SSE_ACCEPT: &str = "text/event-stream";
 
@@ -512,14 +511,14 @@ pub fn router(state: AppState, health_path: &str, mcp_path: &str) -> Router {
             ])
             .chain(metrics_path.clone())
             .collect();
-        let trust_proxy = config.gateway.server.trust_proxy_ip;
+        let trusted_hops = config.gateway.server.trusted_hops();
         router =
             router.layer(axum::middleware::from_fn(
                 move |req: axum::extract::Request, next: axum::middleware::Next| {
                     let canonical = canonical.clone();
                     let exempt = exempt.clone();
                     async move {
-                        redirect_to_canonical(req, next, &canonical, &exempt, trust_proxy).await
+                        redirect_to_canonical(req, next, &canonical, &exempt, trusted_hops).await
                     }
                 },
             ));
@@ -590,7 +589,7 @@ async fn redirect_to_canonical(
     next: axum::middleware::Next,
     canonical: &str,
     exempt: &[String],
-    trust_proxy: bool,
+    trusted_hops: usize,
 ) -> Response {
     let path = req.uri().path();
     if exempt.iter().any(|p| p == path) {
@@ -602,7 +601,7 @@ async fn redirect_to_canonical(
     else {
         return next.run(req).await;
     };
-    let Some(arrived_on) = request_host(req.headers(), trust_proxy) else {
+    let Some(arrived_on) = request_host(req.headers(), trusted_hops) else {
         return next.run(req).await;
     };
     if canonical_host_matches(&arrived_on, &canonical_host) {
@@ -795,15 +794,8 @@ async fn mcp_handler(
         Ok(ctx) => ctx,
         Err(resp) => return refused_credential_response(resp, &config, &headers),
     };
-    let trust_proxy = config.gateway.server.trust_proxy_ip;
-    request_context.client_ip = crate::transports::anon_limit::client_ip(
-        trust_proxy,
-        trust_proxy
-            .then(|| headers.get(X_FORWARDED_FOR))
-            .flatten()
-            .and_then(|v| v.to_str().ok()),
-        peer_ip,
-    );
+    request_context.client_ip =
+        crate::transports::anon_limit::client_ip(&config.gateway.server, &headers, peer_ip);
 
     // The preflight first: a foreign `Origin` is a 403 (MCP Streamable
     // HTTP), whether or not the caller must authenticate.
@@ -901,7 +893,7 @@ fn refused_credential_response(
     config: &crate::config::AppConfig,
     headers: &HeaderMap,
 ) -> Response {
-    let host = request_host(headers, config.gateway.server.trust_proxy_ip);
+    let host = request_host(headers, config.gateway.server.trusted_hops());
     match resource_metadata_url(config, host.as_deref()) {
         Some(url) => with_resource_metadata_pointer(response, &url),
         None => response,
@@ -939,7 +931,7 @@ fn authentication_required_response(
         })),
     )
         .into_response();
-    let host = request_host(headers, config.gateway.server.trust_proxy_ip);
+    let host = request_host(headers, config.gateway.server.trusted_hops());
     let caller = Some(&request_context.identity);
     let aauth = runtime
         .aauth_resource()
@@ -1018,7 +1010,7 @@ fn finish_response(
     // The challenge names the resource metadata bound to the hostname the
     // request arrived on, so a host reaching a custom domain discovers a
     // `resource` equal to the URL it used.
-    let host = request_host(headers, config.gateway.server.trust_proxy_ip);
+    let host = request_host(headers, config.gateway.server.trusted_hops());
     let prm_url = resource_metadata_url(config, host.as_deref()).unwrap_or_default();
     let scope = challenge_scope(config);
     let caller = Some(&request_context.identity);

@@ -284,20 +284,13 @@ fn is_scope_token(scope: &str) -> bool {
             .all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E))
 }
 
-/// The hostname a request arrived for, as `host[:port]`: the first
-/// `X-Forwarded-Host` value when the operator trusts the fronting proxy
-/// (`server.trust_proxy_ip`, the same switch as for `X-Forwarded-For`),
-/// else the `Host` header. Only ever matched against configured resource
-/// identifiers, so a spoofed value selects among operator-set URLs at most.
-pub(crate) fn request_host(headers: &HeaderMap, trust_proxy: bool) -> Option<String> {
-    let forwarded = trust_proxy
-        .then(|| headers.get("x-forwarded-host"))
-        .flatten()
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-    forwarded
+/// The hostname a request arrived for, as `host[:port]`: the
+/// `trusted_hops`-th `X-Forwarded-Host` entry from the right
+/// ([`crate::config::ServerConfig::trusted_hops`]), else the `Host` header.
+/// The value is only compared, with the configured resource identifiers, the
+/// canonical URL and the issuer; no answer repeats it.
+pub(crate) fn request_host(headers: &HeaderMap, trusted_hops: usize) -> Option<String> {
+    crate::transports::anon_limit::forwarded_entry(headers, "x-forwarded-host", trusted_hops)
         .or_else(|| {
             headers
                 .get(axum::http::header::HOST)
