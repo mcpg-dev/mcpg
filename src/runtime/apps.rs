@@ -174,143 +174,42 @@ impl GatewayRuntime {
         request_id: Value,
         tool_name: &str,
         arguments: &Value,
-        mut result: crate::protocol::ToolCallResult,
+        result: crate::protocol::ToolCallResult,
         execution_ms: u64,
         plugin_gate_meta: &Option<Value>,
     ) -> ProtocolHttpResponse {
-        // outputSchema enforcement: fail closed on non-conforming output.
-        if !result.is_error
-            && let Err(validation_err) = self
-                .capability_registry
-                .validate_structured_output(tool_name, &result.structured_content)
-        {
-            warn!(
-                request_id = %request_context.request_id,
-                tool_name = %tool_name,
-                "structuredContent failed outputSchema validation, failing tool"
-            );
-            result.structured_content = None;
-            result.is_error = true;
-            result.content.push(crate::protocol::ToolContent::text(format!(
-                "tool '{tool_name}' declared an outputSchema but returned non-conforming structuredContent: {validation_err}"
-            )));
-        }
-
-        // Post-dispatch tool_gate chain (DLP / redaction / masking).
-        let mut gate_modified_result: Option<Value> = None;
-        // Enter even with no gates loaded when the operator wants
-        // `mcpg.tool.call.completed` records — the empty-chain branch
-        // owns that emission.
-        let has_gates = self.plugin_registry.has_tool_gate_plugins();
-        if has_gates || self.plugin_registry.emits_tool_call_completed() {
-            let plugin_ctx = mcpg_plugin_protocol::PluginContext {
-                request_id: request_context.request_id.as_str().to_owned(),
-                session_id: request_context.session_id.clone(),
-                tool_name: tool_name.to_owned(),
-                identity: plugin_identity_from_request(request_context),
-                transport: transport_label(&request_context.transport).to_owned(),
-                surface: "tool".to_owned(),
-            };
-            // With no gates the chain never reads the result; skip the
-            // serialization on the audit-only path.
-            let result_json = if has_gates {
-                serde_json::to_value(&result).unwrap_or(serde_json::json!({}))
-            } else {
-                serde_json::Value::Null
-            };
-            match self
-                .plugin_registry
-                .evaluate_tool_gates_post(
-                    &plugin_ctx,
-                    arguments,
-                    &result_json,
-                    execution_ms,
-                    request_context.upstream_request_id.as_deref(),
-                )
-                .await
-            {
-                mcpg_plugin_protocol::GateDecision::Allow {
-                    modified_result, ..
-                } => {
-                    gate_modified_result = modified_result;
-                }
-                mcpg_plugin_protocol::GateDecision::Deny {
-                    http_status,
-                    code,
-                    message,
-                    error_data,
-                } => {
-                    return protocol_http_error(
-                        http_status,
-                        Some(request_id),
-                        code,
-                        message,
-                        error_data,
-                    );
-                }
-                mcpg_plugin_protocol::GateDecision::Challenge {
-                    http_status,
-                    code,
-                    message,
-                    challenge_data,
-                } => {
-                    return protocol_http_error(
-                        http_status,
-                        Some(request_id),
-                        code,
-                        message,
-                        Some(challenge_data),
-                    );
-                }
-                mcpg_plugin_protocol::GateDecision::PendingApproval { approval_id, .. } => {
-                    warn!(
-                        request_id = %request_context.request_id,
-                        tool_name = %tool_name,
-                        approval_id = %approval_id,
-                        "post-dispatch tool gate returned PendingApproval; treating as deny (approvals only valid pre-dispatch)",
-                    );
-                    return protocol_http_error(
-                        500,
-                        Some(request_id),
-                        -32603,
-                        format!(
-                            "tool '{tool_name}' post-dispatch gate returned invalid PendingApproval decision"
-                        ),
-                        None,
-                    );
-                }
-            }
-        }
-
-        // Post-dispatch result transform chain.
-        let final_result_json = match gate_modified_result {
-            Some(modified) => modified,
-            None => serde_json::to_value(result).expect("tool call result serialized"),
+        let call = ExitCall {
+            request_context,
+            tool_name,
+            arguments: Some(arguments),
+            execution_ms,
+            gate_meta: plugin_gate_meta,
         };
-        let final_result_json = if self.plugin_registry.has_transform_plugins() {
-            let plugin_ctx = mcpg_plugin_protocol::PluginContext {
-                request_id: request_context.request_id.as_str().to_owned(),
-                session_id: request_context.session_id.clone(),
-                tool_name: tool_name.to_owned(),
-                identity: plugin_identity_from_request(request_context),
-                transport: transport_label(&request_context.transport).to_owned(),
-                surface: "tool".to_owned(),
-            };
-            self.plugin_registry
-                .apply_transforms_post(&plugin_ctx, &final_result_json)
-                .await
-        } else {
-            final_result_json
-        };
+        final_tool_response(request_id, self.result_exit().finish(&call, result).await)
+    }
 
-        ProtocolHttpResponse {
-            http_status: 200,
-            response: ProtocolResponse::JsonRpcSuccess(crate::protocol::JsonRpcSuccess {
-                jsonrpc: "2.0",
-                id: request_id,
-                result: merge_plugin_gate_meta(final_result_json, plugin_gate_meta),
-            }),
-        }
+    /// Answer a call whose argument transform failed.
+    pub(crate) async fn finalize_untransformed_arguments(
+        &self,
+        request_context: &RequestContext,
+        request_id: Value,
+        tool_name: &str,
+        arguments: &Value,
+        plugin_gate_meta: &Option<Value>,
+    ) -> ProtocolHttpResponse {
+        let call = ExitCall {
+            request_context,
+            tool_name,
+            arguments: Some(arguments),
+            execution_ms: 0,
+            gate_meta: plugin_gate_meta,
+        };
+        final_tool_response(
+            request_id,
+            self.result_exit()
+                .finish_untransformed_arguments(&call)
+                .await,
+        )
     }
 
     /// Walk a slice of dynamic-list providers (each with its own

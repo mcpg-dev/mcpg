@@ -51,17 +51,17 @@ pub fn serialize_payload(value: &serde_json::Value) -> (Option<Vec<u8>>, bool) {
     }
 }
 
-/// Same as [`serialize_payload`] for `ToolCallResult` — the result
-/// type doesn't have a `serde_json::Value` representation
-/// available pre-serialization, so we serialize then size-check
-/// in one shot.
-pub fn serialize_result_payload(
-    result: &crate::protocol::ToolCallResult,
+/// Same as [`serialize_payload`] for the answer of a call: the final result,
+/// or the error body that a post-dispatch gate put in its place. The capture
+/// never holds a result that the client did not get.
+pub(crate) fn serialize_final_payload(
+    outcome: &Result<crate::runtime::FinalResult, crate::runtime::RefusedResult>,
 ) -> (Option<Vec<u8>>, bool) {
-    match serde_json::to_vec(result) {
-        Ok(bytes) if bytes.len() <= PAYLOAD_CAPTURE_CAP_BYTES => (Some(bytes), false),
-        Ok(_) => (None, true),
-        Err(_) => (None, false),
+    match outcome {
+        Ok(result) => serialize_payload(result.as_value()),
+        Err(refused) => serde_json::to_value(&refused.error)
+            .map(|error| serialize_payload(&error))
+            .unwrap_or((None, false)),
     }
 }
 
@@ -476,30 +476,36 @@ mod tests {
     }
 
     #[test]
-    fn serialize_result_payload_under_cap_returns_bytes() {
-        let r = ToolCallResult {
-            content: vec![ToolContent::text("ok".to_owned())],
-            structured_content: None,
-            is_error: false,
-            meta: None,
-        };
-        let (bytes, truncated) = serialize_result_payload(&r);
-        assert!(bytes.is_some());
+    fn serialize_final_payload_under_cap_returns_the_result() {
+        let result = serde_json::json!({ "content": [{ "type": "text", "text": "ok" }] });
+        let outcome = Ok(crate::runtime::FinalResult::for_test(result.clone()));
+        let (bytes, truncated) = serialize_final_payload(&outcome);
+        assert_eq!(bytes, serde_json::to_vec(&result).ok());
         assert!(!truncated);
     }
 
     #[test]
-    fn serialize_result_payload_over_cap_returns_truncated_flag() {
+    fn serialize_final_payload_over_cap_returns_truncated_flag() {
         let big = "x".repeat(PAYLOAD_CAPTURE_CAP_BYTES + 1);
-        let r = ToolCallResult {
-            content: vec![ToolContent::text(big)],
-            structured_content: None,
-            is_error: false,
-            meta: None,
-        };
-        let (bytes, truncated) = serialize_result_payload(&r);
+        let outcome = Ok(crate::runtime::FinalResult::for_test(big.into()));
+        let (bytes, truncated) = serialize_final_payload(&outcome);
         assert!(bytes.is_none());
         assert!(truncated);
+    }
+
+    #[test]
+    fn serialize_final_payload_of_a_refusal_returns_its_error() {
+        let error = crate::protocol::JsonRpcErrorBody {
+            code: -32001,
+            message: "denied".to_owned(),
+            data: None,
+        };
+        let (bytes, truncated) = serialize_final_payload(&Err(crate::runtime::RefusedResult {
+            http_status: 403,
+            error: error.clone(),
+        }));
+        assert_eq!(bytes, serde_json::to_vec(&error).ok());
+        assert!(!truncated);
     }
 
     /// Test recorder that captures samples into a buffer + reports

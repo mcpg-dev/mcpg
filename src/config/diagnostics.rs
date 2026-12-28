@@ -509,6 +509,62 @@ fn event_rule_warnings(config: &AppConfig) -> Vec<String> {
         .collect()
 }
 
+/// Transform entries without a `chain` key that look like they are meant for
+/// one pipeline step or event only: a step or an event names them, or they
+/// carry no `config`. The global chain runs them on every tool call, and with
+/// `on_error: fail` a config they refuse fails every call.
+pub fn transform_chain_warnings(config: &AppConfig) -> Vec<String> {
+    let mut named: std::collections::HashSet<&str> = config
+        .mcp
+        .capabilities
+        .events
+        .iter()
+        .filter_map(|ty| ty.transform.as_ref())
+        .map(|transform| transform.plugin.as_str())
+        .collect();
+    for (_, binding) in config.all_bindings() {
+        let steps = (binding.backend.kind == "pipeline")
+            .then(|| binding.backend.spec.get("steps"))
+            .flatten()
+            .and_then(serde_json::Value::as_array);
+        named.extend(
+            steps
+                .into_iter()
+                .flatten()
+                .filter(|step| step["kind"] == "plugin_transform")
+                .filter_map(|step| step["plugin"].as_str()),
+        );
+    }
+    config
+        .plugins
+        .iter()
+        .filter(|entry| !entry.disabled && entry.class == "transform" && entry.chain.is_none())
+        .filter_map(|entry| {
+            let reason = if named.contains(entry.id.as_str()) {
+                "a pipeline step or an event names it"
+            } else if entry.config.is_null() {
+                "it has no `config`"
+            } else {
+                return None;
+            };
+            Some(format!(
+                "plugins[] entry `{}` is in the global transform chain, so it runs on every tool \
+                 call, but {reason}. A config that the plugin refuses fails every call. Set \
+                 `chain: false` if only pipeline steps or events use it, or `chain: true` to \
+                 keep it in the chain without this warning",
+                entry.id
+            ))
+        })
+        .collect()
+}
+
+/// Boot-side counterpart to [`transform_chain_warnings`].
+pub fn warn_transform_chain(config: &AppConfig) {
+    for warning in transform_chain_warnings(config) {
+        warn!("{warning}");
+    }
+}
+
 /// Boot-side counterpart to [`access_posture_warnings`].
 pub fn warn_access_posture(config: &AppConfig) {
     for warning in access_posture_warnings(config) {
@@ -742,6 +798,44 @@ governance:
         let warnings = access_posture_warnings(&cfg);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("`offline_access`"), "{}", warnings[0]);
+    }
+
+    /// A transform that a step or an event names, or that has no config, is
+    /// in the global chain unless its entry says otherwise.
+    #[test]
+    fn a_transform_that_looks_step_only_warns_without_a_chain_key() {
+        let entry = |extra: &str| {
+            format!(
+                "plugins:\n  - {{ id: acme.t, class: transform, source: {{ path: ./t.so }}{extra} }}\n"
+            )
+        };
+        let pipeline = "mcp:\n  capabilities:\n    tools:\n      - name: flow\n        \
+                        description: d\n        backend:\n          kind: pipeline\n          \
+                        steps:\n            - { id: s, kind: plugin_transform, plugin: acme.t }\n";
+        let event = "mcp:\n  capabilities:\n    events:\n      - name: e\n        transform: { \
+                     plugin: acme.t, expression: x }\n        source: { inbound: { source_id: s, \
+                     allow_unsigned: true } }\n";
+        let configured = ", config: { expression: a }";
+        for (yaml, reason) in [
+            (format!("{}{pipeline}", entry(configured)), "names it"),
+            (format!("{}{event}", entry(configured)), "names it"),
+            (entry(""), "no `config`"),
+        ] {
+            let warnings = transform_chain_warnings(&config(&yaml));
+            assert_eq!(warnings.len(), 1, "{yaml}: {warnings:?}");
+            assert!(warnings[0].contains("`acme.t`"), "{}", warnings[0]);
+            assert!(warnings[0].contains(reason), "{}", warnings[0]);
+            assert!(warnings[0].contains("`chain: false`"), "{}", warnings[0]);
+        }
+        for quiet in [
+            entry(configured),
+            format!("{}{pipeline}", entry(", chain: false")),
+            format!("{}{pipeline}", entry(", chain: true")),
+            format!("{}{pipeline}", entry(", disabled: true")),
+        ] {
+            let warnings = transform_chain_warnings(&config(&quiet));
+            assert!(warnings.is_empty(), "{quiet}: {warnings:?}");
+        }
     }
 
     /// A rule keyed on an event type nobody declared governs nothing, which

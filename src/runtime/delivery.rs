@@ -1,8 +1,7 @@
 use super::*;
 
 impl GatewayRuntime {
-    /// Run the post-dispatch tool-gate chain and the post-dispatch result
-    /// transforms on the result of a resumed tool pipeline, against the
+    /// The final result of a resumed tool pipeline, checked against the
     /// context of the call that started it, as the first-round path does.
     /// A post gate that does not allow the result turns it into an error
     /// result, which the resume answers in its success slot.
@@ -10,76 +9,18 @@ impl GatewayRuntime {
         &self,
         origin: &PipelineOrigin,
         tool_result: crate::protocol::ToolCallResult,
-    ) -> crate::protocol::ToolCallResult {
-        let has_gates = self.plugin_registry.has_tool_gate_plugins();
-        let has_transforms = self.plugin_registry.has_transform_plugins();
-        if !has_gates && !has_transforms && !self.plugin_registry.emits_tool_call_completed() {
-            return tool_result;
-        }
-        let plugin_ctx = mcpg_plugin_protocol::PluginContext {
-            request_id: origin.request_context.request_id.as_str().to_owned(),
-            session_id: origin.request_context.session_id.clone(),
-            tool_name: origin.tool_name.clone(),
-            identity: plugin_identity_from_request(&origin.request_context),
-            transport: transport_label(&origin.request_context.transport).to_owned(),
-            surface: "tool".to_owned(),
+    ) -> FinalResult {
+        let call = ExitCall {
+            request_context: &origin.request_context,
+            tool_name: &origin.tool_name,
+            arguments: Some(&origin.arguments),
+            execution_ms: (Utc::now() - origin.started_at).num_milliseconds().max(0) as u64,
+            gate_meta: &None,
         };
-        let execution_ms = (Utc::now() - origin.started_at).num_milliseconds().max(0) as u64;
-        let mut result_json =
-            serde_json::to_value(&tool_result).expect("tool call result serialized");
-        if has_gates || self.plugin_registry.emits_tool_call_completed() {
-            let gate_input = if has_gates {
-                result_json.clone()
-            } else {
-                Value::Null
-            };
-            match self
-                .plugin_registry
-                .evaluate_tool_gates_post(
-                    &plugin_ctx,
-                    &origin.arguments,
-                    &gate_input,
-                    execution_ms,
-                    origin.request_context.upstream_request_id.as_deref(),
-                )
-                .await
-            {
-                mcpg_plugin_protocol::GateDecision::Allow {
-                    modified_result, ..
-                } => {
-                    if let Some(modified) = modified_result {
-                        result_json = modified;
-                    }
-                }
-                mcpg_plugin_protocol::GateDecision::Deny { message, .. }
-                | mcpg_plugin_protocol::GateDecision::Challenge { message, .. } => {
-                    return post_gate_error_result(message);
-                }
-                mcpg_plugin_protocol::GateDecision::PendingApproval { approval_id, .. } => {
-                    warn!(
-                        tool_name = %origin.tool_name,
-                        approval_id = %approval_id,
-                        "post-dispatch tool gate returned PendingApproval on a resumed pipeline; treating as deny",
-                    );
-                    return post_gate_error_result(format!(
-                        "tool '{}' post-dispatch gate returned invalid PendingApproval decision",
-                        origin.tool_name
-                    ));
-                }
-            }
-        }
-        if has_transforms {
-            result_json = self
-                .plugin_registry
-                .apply_transforms_post(&plugin_ctx, &result_json)
-                .await;
-        }
-        serde_json::from_value(result_json).unwrap_or_else(|e| {
-            post_gate_error_result(format!(
-                "tool '{}' post-dispatch plugins produced a result that is not a tool result: {e}",
-                origin.tool_name
-            ))
-        })
+        self.result_exit()
+            .finish(&call, tool_result)
+            .await
+            .unwrap_or_else(RefusedResult::into_tool_error)
     }
 
     /// Publish the SEP-2663 `notifications/tasks` notification carrying the
@@ -218,9 +159,6 @@ impl GatewayRuntime {
         let related_task_id = pipeline_state.related_task_id.clone();
         let pipeline_surface = pipeline_state.surface;
         let session_id = pipeline_state.session_id.clone();
-        // Captured before resume_pipeline consumes the state; the Complete
-        // arm enforces the tool's outputSchema on the result.
-        let pipeline_tool_name = pipeline_state.tool_name.clone();
         let origin = PipelineOrigin::of(&pipeline_state);
         let (pipeline_retry, _cancel_cleanup) = self.pipeline_retry(request_context, &reply_id);
         let outcome = self.execution_dispatcher.resume_pipeline(
@@ -240,7 +178,6 @@ impl GatewayRuntime {
                 related_task_id: related_task_id.as_deref(),
                 surface: pipeline_surface,
                 session_id: &session_id,
-                tool_name: &pipeline_tool_name,
                 origin: &origin,
             },
         )
@@ -423,7 +360,6 @@ impl GatewayRuntime {
         let related_task_id = pipeline_state.related_task_id.clone();
         let pipeline_surface = pipeline_state.surface;
         let session_id = pipeline_state.session_id.clone();
-        let pipeline_tool_name = pipeline_state.tool_name.clone();
 
         let step_result = pipeline_store::StepResult {
             output: Value::Object(combined),
@@ -454,7 +390,6 @@ impl GatewayRuntime {
                 related_task_id: related_task_id.as_deref(),
                 surface: pipeline_surface,
                 session_id: &session_id,
-                tool_name: &pipeline_tool_name,
                 origin: &origin,
             },
         )
@@ -472,46 +407,23 @@ impl GatewayRuntime {
         resumed: ResumedPipeline<'_>,
     ) -> ProtocolHttpResponse {
         match outcome {
-            execution::PipelineOutcome::Complete(mut tool_result) => {
+            execution::PipelineOutcome::Complete(tool_result) => {
                 let _ = self.pipeline_store.delete_pipeline(resumed.pipeline_id);
-
-                // strict outputSchema parity with the direct path: a
-                // suspending tool that declared an outputSchema must
-                // still return conforming structuredContent. No-op for
-                // prompt/resource surfaces (no tool-output validator).
-                if !tool_result.is_error
-                    && let Err(validation_err) =
-                        self.capability_registry.validate_structured_output(
-                            resumed.tool_name,
-                            &tool_result.structured_content,
-                        )
-                {
-                    warn!(
-                        request_id = %request_context.request_id,
-                        tool_name = %resumed.tool_name,
-                        "structuredContent failed outputSchema validation, failing tool"
+                if resumed.surface != pipeline_store::PipelineSurface::Tool {
+                    return self.pipeline_result_response(
+                        request_context,
+                        resumed.reply_id,
+                        resumed.surface,
+                        &tool_result,
                     );
-                    tool_result.structured_content = None;
-                    tool_result.is_error = true;
-                    tool_result.content.push(crate::protocol::ToolContent::text(format!(
-                        "tool '{}' declared an outputSchema but returned non-conforming structuredContent: {validation_err}",
-                        resumed.tool_name
-                    )));
                 }
-                if resumed.surface == pipeline_store::PipelineSurface::Tool {
-                    tool_result = self
-                        .finish_resumed_tool_pipeline(resumed.origin, tool_result)
-                        .await;
-                }
+                let result = self
+                    .finish_resumed_tool_pipeline(resumed.origin, tool_result)
+                    .await;
                 if let Some(task_id) = resumed.related_task_id {
-                    self.complete_resumed_task(task_id, &resumed, &tool_result);
+                    self.complete_resumed_task(task_id, &resumed, result.clone());
                 }
-                self.pipeline_result_response(
-                    request_context,
-                    resumed.reply_id,
-                    resumed.surface,
-                    &tool_result,
-                )
+                final_tool_response(resumed.reply_id, Ok(result))
             }
             execution::PipelineOutcome::Suspended(server_request) => {
                 self.build_input_required_response(
@@ -536,14 +448,8 @@ impl GatewayRuntime {
                 // The refusal ends the call, so the post-dispatch chain records
                 // it as it records a completed result.
                 if resumed.surface == pipeline_store::PipelineSurface::Tool {
-                    let refused = crate::protocol::ToolCallResult {
-                        content: vec![crate::protocol::ToolContent::text(missing.message.clone())],
-                        structured_content: None,
-                        is_error: true,
-                        meta: None,
-                    };
                     let _ = self
-                        .finish_resumed_tool_pipeline(resumed.origin, refused)
+                        .finish_resumed_tool_pipeline(resumed.origin, missing.tool_error())
                         .await;
                 }
                 if let Some(task_id) = resumed.related_task_id {
@@ -566,17 +472,14 @@ impl GatewayRuntime {
         &self,
         task_id: &str,
         resumed: &ResumedPipeline<'_>,
-        tool_result: &crate::protocol::ToolCallResult,
+        result: FinalResult,
     ) {
         // A tool result, `isError: true` included, completes the task;
         // only a JSON-RPC error fails it.
-        let envelope = task_store::TerminalEnvelope::success(
-            serde_json::to_value(tool_result).unwrap_or(serde_json::json!({})),
-        );
         let _ = self.task_store.store_task_terminal(
             task_id,
             crate::protocol::TaskStatus::Completed,
-            envelope,
+            task_store::TerminalEnvelope::success(result),
         );
         if let Some(owner) = resumed.origin.request_context.task_owner_key()
             && let Ok(record) = self.task_store.get_task(task_id, &owner)
@@ -587,10 +490,10 @@ impl GatewayRuntime {
 
     /// The JSON-RPC success of a completed pipeline under `reply_id`, the id
     /// of the request it answers, projected onto the surface that started
-    /// it. A `tools/call` returns the raw `ToolCallResult`; a suspending
-    /// `prompts/get` projects onto `PromptGetResult` (`{ messages: [...] }`)
-    /// so the client's MRTR round 2 sees a spec-shaped result, not a tool
-    /// envelope.
+    /// it: a suspending `prompts/get` projects onto `PromptGetResult`
+    /// (`{ messages: [...] }`), so the client's MRTR round 2 sees a
+    /// spec-shaped result, not a tool envelope. A completed `tools/call`
+    /// answers through [`final_tool_response`] instead.
     fn pipeline_result_response(
         &self,
         request_context: &RequestContext,
@@ -938,7 +841,6 @@ struct ResumedPipeline<'a> {
     related_task_id: Option<&'a str>,
     surface: pipeline_store::PipelineSurface,
     session_id: &'a str,
-    tool_name: &'a str,
     origin: &'a PipelineOrigin,
 }
 
@@ -959,14 +861,5 @@ impl PipelineOrigin {
             arguments: state.original_args.clone(),
             started_at: state.created_at,
         }
-    }
-}
-
-fn post_gate_error_result(message: String) -> crate::protocol::ToolCallResult {
-    crate::protocol::ToolCallResult {
-        content: vec![crate::protocol::ToolContent::text(message)],
-        structured_content: None,
-        is_error: true,
-        meta: None,
     }
 }

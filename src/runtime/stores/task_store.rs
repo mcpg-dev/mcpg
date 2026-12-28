@@ -23,6 +23,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::protocol::{JsonRpcErrorBody, Task, TaskStatus};
+use crate::runtime::FinalResult;
 
 /// Default poll interval recommended to clients (milliseconds).
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2000;
@@ -60,14 +61,15 @@ pub enum TerminalEnvelope {
     /// the original request would have placed on a `JsonRpcSuccess`. For
     /// task-augmented `tools/call` this is the serialized `ToolCallResult`,
     /// including any `isError: true` tool-execution failures (those remain
-    /// successful JSON-RPC responses per the tools spec).
-    Success { result: Value },
+    /// successful JSON-RPC responses per the tools spec). It is the final
+    /// result, so a task cannot hold what the post-dispatch checks withhold.
+    Success { result: FinalResult },
     /// JSON-RPC error response: the full error body (`code`, `message`, `data`).
     Error { error: JsonRpcErrorBody },
 }
 
 impl TerminalEnvelope {
-    pub fn success(result: Value) -> Self {
+    pub fn success(result: FinalResult) -> Self {
         TerminalEnvelope::Success { result }
     }
 
@@ -940,16 +942,16 @@ mod tests {
         let record = store
             .create_task("sess-1", serde_json::json!(1), "test.tool")
             .unwrap();
-        let envelope = TerminalEnvelope::success(
+        let envelope = TerminalEnvelope::success(FinalResult::for_test(
             serde_json::json!({"content": [{"type": "text", "text": "hello"}]}),
-        );
+        ));
         store
             .store_task_terminal(&record.task.task_id, TaskStatus::Completed, envelope)
             .unwrap();
 
         match terminal_envelope(&store, &record.task.task_id) {
             TerminalEnvelope::Success { result } => {
-                assert_eq!(result["content"][0]["text"], "hello");
+                assert_eq!(result.as_value()["content"][0]["text"], "hello");
             }
             other => panic!("expected Success, got {other:?}"),
         }
@@ -974,7 +976,7 @@ mod tests {
             .store_task_terminal(
                 &record.task.task_id,
                 TaskStatus::Completed,
-                TerminalEnvelope::success(serde_json::json!({"ok": true})),
+                TerminalEnvelope::success(FinalResult::for_test(serde_json::json!({"ok": true}))),
             )
             .unwrap();
         let err = store
@@ -1001,7 +1003,7 @@ mod tests {
             .store_task_terminal(
                 &record.task.task_id,
                 TaskStatus::Completed,
-                TerminalEnvelope::success(serde_json::json!({})),
+                TerminalEnvelope::success(FinalResult::for_test(serde_json::json!({}))),
             )
             .unwrap();
         let err = store
@@ -1057,9 +1059,7 @@ mod tests {
             .store_task_terminal(
                 &record.task.task_id,
                 TaskStatus::Completed,
-                TerminalEnvelope::Success {
-                    result: serde_json::json!({}),
-                },
+                TerminalEnvelope::success(FinalResult::for_test(serde_json::json!({}))),
             )
             .unwrap();
         let err = store
@@ -1119,7 +1119,7 @@ mod tests {
             .store_task_terminal(
                 &record.task.task_id,
                 TaskStatus::Completed,
-                TerminalEnvelope::success(serde_json::json!({})),
+                TerminalEnvelope::success(FinalResult::for_test(serde_json::json!({}))),
             )
             .unwrap();
         let err = store

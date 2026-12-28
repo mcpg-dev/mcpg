@@ -412,11 +412,11 @@ are the primary extension seams.
  ┌──────────────────────────────────────────────────────────────┐
  │  ⑧ Plugin Transform Chain (Pre-Dispatch)       🔌 EXTENSIBLE │
  │  plugin_registry.apply_transforms_pre(ctx, &args)             │
- │  • Evaluates all registered TransformPlugin instances         │
+ │  • Evaluates each TransformPlugin without `chain: false`      │
  │  • Each plugin sees the output of the previous one            │
  │  • Can rewrite, enrich, or redact tool arguments              │
- │  • Error outcomes are logged and passthrough (no short-       │
- │    circuit) — the last-good value is used                     │
+ │  • An error stops the call before the backend; with           │
+ │    `on_error: pass` the last-good value is used               │
  │  Entity: PluginRegistry → mutated arguments (Value)           │
  └──────────────────────────┬───────────────────────────────────┘
                             ▼
@@ -468,6 +468,8 @@ are the primary extension seams.
  │  ⑪ Plugin Transform Chain (Post-Dispatch)      🔌 EXTENSIBLE │
  │  plugin_registry.apply_transforms_post(ctx, &result)          │
  │  • PII masking, response enrichment, schema migration         │
+ │  • An error withholds the result; with `on_error: pass`       │
+ │    the last-good value is used                                │
  │  Entity: PluginRegistry → mutated result (Value)              │
  └──────────────────────────┬───────────────────────────────────┘
                             ▼
@@ -589,7 +591,7 @@ async fn transform_result(
 ) -> TransformResult;
 ```
 
-**Behavior:** All transform plugins run in order. Each receives the output of the previous one (chained). Transforms cannot short-circuit — they always produce output.
+**Behavior:** All transform plugins run in order. Each receives the output of the previous one (chained). When a transform gives no value — an error, a panic, a timeout, or a disabled plugin — the chain stops and the caller gets a tool error with a fixed text: the backend is not called, or its result is withheld. `on_error: pass` on the `plugins[]` entry goes on with the last good value instead, and `chain: false` keeps the plugin out of this chain.
 
 **Custom extensions (examples):**
 - PII masking / redaction

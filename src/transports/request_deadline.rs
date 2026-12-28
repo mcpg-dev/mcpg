@@ -385,7 +385,7 @@ pub(crate) mod tests {
 
     /// A handler dropped before any backend call began is cancelled; once a
     /// call began, it finishes on a task of its own.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_dropped_request_finishes_only_once_a_backend_call_began() {
         for begin_call in [false, true] {
             let (finished, finish) = tokio::sync::oneshot::channel();
@@ -402,7 +402,7 @@ pub(crate) mod tests {
 
     /// Through the layer: a request dropped before its response finishes
     /// its handler once a backend call began, and cancels it otherwise.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_layer_detaches_a_dropped_request_only_once_a_backend_call_began() {
         for begin_call in [false, true] {
             let (finished, finish) = tokio::sync::oneshot::channel::<()>();

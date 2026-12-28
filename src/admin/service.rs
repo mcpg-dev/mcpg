@@ -85,7 +85,7 @@ impl AdminService {
     pub fn readiness(&self) -> ReadinessResponse {
         let rt = self.runtime.load();
         ReadinessResponse {
-            ready: true,
+            ready: rt.readiness_snapshot().status != crate::runtime::ReadinessStatus::NotReady,
             uptime_secs: rt.uptime_secs(),
             session_count: self.session_store.active_session_count(),
         }

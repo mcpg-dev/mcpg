@@ -94,6 +94,20 @@ pub fn validate_plugins(entries: &[PluginEntryConfig]) -> Result<()> {
                 valid = mcpg_plugin_protocol::abi::ALL_KINDS.join(", ")
             ));
         }
+        if class != "transform" {
+            for (key, set) in [
+                ("chain", entry.chain.is_some()),
+                ("on_error", entry.on_error.is_some()),
+            ] {
+                if set {
+                    return Err(anyhow::anyhow!(
+                        "{path}.{key} applies to `class: transform` only, but '{}' has \
+                         `class: {class}`; remove the key",
+                        entry.id
+                    ));
+                }
+            }
+        }
         if !entry.source.is_well_formed() {
             return Err(anyhow::anyhow!(
                 "{}.source must specify exactly one of `path` or `oci` (got path={:?}, oci={:?})",
@@ -272,6 +286,20 @@ pub struct PluginEntryConfig {
     /// override Deny/Challenge → Allow. Defaults to true (enforce).
     #[serde(default = "bool_true")]
     pub enforce: bool,
+    /// `transform` plugins only: whether the plugin joins the global
+    /// transform chain, which runs on the arguments and the result of every
+    /// tool call. Default `true`. Set `false` when only pipeline
+    /// `plugin_transform` steps or event transforms use the plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<bool>,
+    /// `transform` plugins only: what the global transform chain does when
+    /// this plugin gives no value, because it returned an error, panicked,
+    /// timed out, or is disabled. `fail` (default) answers the call with an
+    /// error: the backend is not called, or its result is withheld. `pass`
+    /// logs a warning and goes on with the value the plugin was given. A
+    /// pipeline step or an event transform always fails on an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_error: Option<TransformOnErrorConfig>,
     /// When `true`, the plugin entry is parsed + validated but not
     /// loaded at boot. Useful for keeping a plugin's config in source
     /// control while temporarily turning it off without removing the
@@ -317,6 +345,30 @@ impl PluginEntryConfig {
     pub fn ref_or_id(&self) -> &str {
         self.r#ref.as_deref().unwrap_or(&self.id)
     }
+
+    /// The entry's `chain` and `on_error` with their defaults.
+    pub fn transform_options(&self) -> mcpg_plugin_host::TransformOptions {
+        mcpg_plugin_host::TransformOptions {
+            chain: self.chain.unwrap_or(true),
+            on_error: match self.on_error.unwrap_or_default() {
+                TransformOnErrorConfig::Fail => mcpg_plugin_host::TransformOnError::Fail,
+                TransformOnErrorConfig::Pass => mcpg_plugin_host::TransformOnError::Pass,
+            },
+        }
+    }
+}
+
+/// `on_error:` of a transform plugin entry.
+#[derive(
+    Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TransformOnErrorConfig {
+    /// The call gets an error and no value.
+    #[default]
+    Fail,
+    /// The chain goes on with the value the plugin was given.
+    Pass,
 }
 
 /// Reverse-DNS check for the `ref` field — lowercase letters, digits,

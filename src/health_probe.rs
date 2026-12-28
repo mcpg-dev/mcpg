@@ -170,13 +170,13 @@ mod tests {
         addr
     }
 
-    /// A loopback port that nothing listens on.
-    fn closed_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
+    /// A loopback port that refuses connections. The socket is bound and does
+    /// not listen; it keeps the port as long as the caller holds it.
+    fn closed_port() -> (tokio::net::TcpSocket, u16) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        (socket, port)
     }
 
     #[test]
@@ -317,7 +317,8 @@ mod tests {
 
     #[tokio::test]
     async fn no_listener_exits_1() {
-        let url = probe_url(&server(&format!("127.0.0.1:{}", closed_port()))).unwrap();
+        let (_socket, port) = closed_port();
+        let url = probe_url(&server(&format!("127.0.0.1:{port}"))).unwrap();
         let outcome = probe(&url, PROBE_TIMEOUT).await;
         assert_eq!(report(&outcome), 1, "{outcome:?}");
     }

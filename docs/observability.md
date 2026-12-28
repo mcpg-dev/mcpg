@@ -182,10 +182,14 @@ gateway. It stays HTTP 200: a restart would bring no licence.
 
 ### `GET /ready`
 
-Returns HTTP 200 when all subsystems are ready. Used for readiness probes. The
-body's `status` is `ready`, `not_ready`, or `degraded` with a `license` check
-naming the hold, as above; `degraded` keeps the gateway in rotation, since it
+Used for readiness probes. Returns HTTP 200 when the body's `status` is `ready`
+or `degraded`, and HTTP 503 when it is `not_ready`. `degraded` has a `license`
+check naming the hold, as above; it keeps the gateway in rotation, since it
 still serves its listings and answers every refused call with the reason.
+`checks` names each check, in every status.
+
+Do not use this path for a liveness probe: a gateway that waits for its cluster
+coordinator does not need a restart.
 
 ### `GET /runtime`
 

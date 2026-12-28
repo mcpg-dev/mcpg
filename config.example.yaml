@@ -787,8 +787,10 @@ governance:
 #   tool-gate   — Pre/post dispatch evaluation (allow, deny, challenge).
 #                 Short-circuits on first deny/challenge in chain.
 #                 Allow metadata is merged across plugins (e.g. payment receipts).
-#   transform   — Pre/post argument/result transformation (no short-circuit).
-#                 Errors are logged and skipped; each transform sees previous output.
+#   transform   — Pre/post argument/result transformation; each transform sees
+#                 previous output. An error fails the call (`on_error: fail`,
+#                 the default) or is logged and skipped (`on_error: pass`).
+#                 `chain: false` leaves the plugin to pipeline steps and events.
 #   identity    — Identity resolution from request headers/tokens.
 #                 First "resolved" wins; "none" falls through to next plugin.
 #
@@ -1032,18 +1034,20 @@ governance:
 #   # - id: dev.mcpg.policy.casbin  # libmcpg_plugin_policy_casbin.so | model (CONF, req), policy? (CSV) or policy_uri?, skip_missing_policies=false
 #
 #   # ────────────────── TRANSFORMS (class: transform) ──────────────────
-#   - id: dev.mcpg.masking
+#   - id: dev.mcpg.transform.masking
 #     kind: wasm                         # masking ships as a Wasm component (build --features wasm-plugins)
 #     class: transform
-#     source: { path: ./plugins/masking.wasm }
+#     source: { path: ./plugins/mcpg_plugin_transform_masking.wasm }
 #     limits: { memory_mb: 16, fuel: 5000000, timeout_ms: 50 }
+#     chain: true                        # default; false = pipeline steps and events only
+#     on_error: fail                     # default; pass would send the value on unmasked
 #     config:
-#       redact_pii: true                 # auto-detect + redact email / phone / SSN
-#       cache_masks: false
-#       rules:                           # (opt) explicit field masking
-#         - path_pattern: "$.card_*"     # JSONPath glob
-#           mask_char: "*"
-#           preserve_edges: true
+#       policy: strict                   # strict | input_only | output_only
+#       redact_fields: [ssn, password, "card_*"]   # field names; a trailing * is a prefix
+#       mask_char: "*"
+#       mask_length: 8
+#       preserve_type: false             # false also masks numbers and booleans, as null
+#       nested: true
 #
 #   # ────────────── IDENTITY PROVIDERS (class: identity_provider) ──────────────
 #   # First Resolved wins; resolution.trust_level = verified | header_asserted.

@@ -481,6 +481,8 @@ mod tests {
             granted_capabilities: Vec::new(),
             limits: None,
             enforce: true,
+            chain: None,
+            on_error: None,
             disabled: false,
             inline_dispatch: false,
             http_route: None,

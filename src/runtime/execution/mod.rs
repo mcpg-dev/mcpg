@@ -137,6 +137,16 @@ impl MissingClientCapability {
         }
     }
 
+    /// The refusal as the post-dispatch chain records it.
+    pub(crate) fn tool_error(&self) -> ToolCallResult {
+        ToolCallResult {
+            content: vec![ToolContent::text(self.message.clone())],
+            structured_content: None,
+            is_error: true,
+            meta: None,
+        }
+    }
+
     /// The error response to request `id`. Over HTTP the status is `400`.
     pub(crate) fn response(&self, id: Value) -> crate::protocol::ProtocolHttpResponse {
         crate::protocol::ProtocolHttpResponse {

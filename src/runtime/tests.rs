@@ -2094,6 +2094,95 @@ async fn gateway_apps_listed_and_read_end_to_end() {
     );
 }
 
+/// A transform that refuses every value and quotes it.
+struct RefusingTransform(mcpg_plugin_protocol::PluginManifest);
+
+#[mcpg_plugin_protocol::async_trait]
+impl mcpg_plugin_protocol::TransformPlugin for RefusingTransform {
+    fn manifest(&self) -> &mcpg_plugin_protocol::PluginManifest {
+        &self.0
+    }
+
+    async fn transform_arguments(
+        &self,
+        _ctx: &mcpg_plugin_protocol::PluginContext,
+        arguments: &serde_json::Value,
+        _config: &serde_json::Value,
+    ) -> mcpg_plugin_protocol::TransformResult {
+        mcpg_plugin_protocol::TransformResult::Error {
+            message: format!("cannot read {arguments}"),
+        }
+    }
+
+    async fn transform_result(
+        &self,
+        ctx: &mcpg_plugin_protocol::PluginContext,
+        result: &serde_json::Value,
+        config: &serde_json::Value,
+    ) -> mcpg_plugin_protocol::TransformResult {
+        self.transform_arguments(ctx, result, config).await
+    }
+}
+
+/// The answer of a pipeline that a client response resumed goes through the
+/// transform chain as the first answer does.
+#[tokio::test]
+async fn a_resumed_pipeline_withholds_a_result_its_transform_refuses() {
+    const RAW: &str = "ssn-123-45-6789";
+    let resumed = crate::protocol::ToolCallResult {
+        content: vec![crate::protocol::ToolContent::text(RAW.to_owned())],
+        structured_content: None,
+        is_error: false,
+        meta: None,
+    };
+    let origin = super::delivery::PipelineOrigin {
+        request_context: request_context(anonymous()),
+        tool_name: "flow".to_owned(),
+        arguments: serde_json::json!({}),
+        started_at: Utc::now(),
+    };
+    for (on_error, withheld) in [
+        (mcpg_plugin_host::TransformOnError::Fail, true),
+        (mcpg_plugin_host::TransformOnError::Pass, false),
+    ] {
+        let mut registry = mcpg_plugin_host::PluginRegistry::new();
+        registry
+            .register_transform_with_options(
+                None,
+                Box::new(RefusingTransform(mcpg_plugin_protocol::PluginManifest {
+                    id: "test.transform.refusing".to_owned(),
+                    version: "0.1.0".to_owned(),
+                    name: "Refusing transform".to_owned(),
+                    plugin_class: mcpg_plugin_protocol::PluginClass::Transform,
+                    protocol_version: mcpg_plugin_protocol::PROTOCOL_VERSION.to_owned(),
+                    license: None,
+                    required_capabilities: Vec::new(),
+                    tags: Vec::new(),
+                    provides: Vec::new(),
+                    provides_schemes: Vec::new(),
+                    module_path_prefix: String::new(),
+                    backend_profile: None,
+                })),
+                mcpg_plugin_protocol::PluginTier::Native,
+                serde_json::json!({}),
+                mcpg_plugin_host::TransformOptions {
+                    chain: true,
+                    on_error,
+                },
+            )
+            .unwrap();
+        let mut runtime = test_runtime();
+        runtime.plugin_registry = Arc::new(registry);
+        let answer = runtime
+            .finish_resumed_tool_pipeline(&origin, resumed.clone())
+            .await;
+        let text = answer.as_value().to_string();
+        assert_eq!(answer.as_value()["isError"] == true, withheld, "{text}");
+        assert_eq!(text.contains(RAW), !withheld, "{text}");
+        assert!(!text.contains("cannot read"), "{text}");
+    }
+}
+
 /// A pre gate that asks for an approval on every request.
 struct ApprovalGate(mcpg_plugin_protocol::PluginManifest);
 

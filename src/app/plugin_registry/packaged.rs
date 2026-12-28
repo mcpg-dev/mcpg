@@ -121,6 +121,7 @@ pub(crate) fn load_packaged_plugin(
 
     let config_json = entry.config.clone();
     let enforce = entry.enforce;
+    let transform = entry.transform_options();
     let plugin_id = entry.id.clone();
     let artifact_path = unpacked.artifact_path.clone();
     let descriptor = unpacked.descriptor.clone();
@@ -194,6 +195,8 @@ pub(crate) fn load_packaged_plugin(
                 config: config_json,
                 inline_dispatch: entry.inline_dispatch,
                 enforce,
+                class: entry.class.clone(),
+                transform,
                 http_route: super::entities::native_http_route_overrides(entry),
             };
             // The late-bound wrapper itself, so host calls reach the real
@@ -306,10 +309,12 @@ pub(crate) fn load_packaged_plugin(
                                 wasm_engine,
                                 artifact,
                             )?;
-                            registry.register_transform(
+                            registry.register_transform_with_options(
+                                None,
                                 Box::new(p),
                                 mcpg_plugin_protocol::PluginTier::Wasm,
                                 config_json,
+                                transform,
                             )
                         }
                         PluginClass::IdentityProvider => {

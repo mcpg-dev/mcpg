@@ -7,6 +7,7 @@
 //! `WWW-Authenticate` challenge).
 
 use super::*;
+use crate::runtime::ReadinessStatus;
 use crate::runtime::authorization_server::dpop::{DPOP_JKT_ATTRIBUTE, DPOP_SCHEME, DpopChallenge};
 
 const PROTOCOL_VERSION_HEADER_NAME: HeaderName = HeaderName::from_static(PROTOCOL_VERSION_HEADER);
@@ -21,8 +22,13 @@ pub(crate) fn map_gateway_response(response: GatewayResponse) -> Response {
     let request_id = response.request_id.clone();
     let response = match response.payload {
         GatewayResponsePayload::Readiness(snapshot) => {
-            Json(serde_json::to_value(snapshot).expect("readiness snapshot serialized"))
-                .into_response()
+            // A probe reads the status code only.
+            let status = match snapshot.status {
+                ReadinessStatus::Ready | ReadinessStatus::Degraded => axum::http::StatusCode::OK,
+                ReadinessStatus::NotReady => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            };
+            let body = serde_json::to_value(snapshot).expect("readiness snapshot serialized");
+            (status, Json(body)).into_response()
         }
         GatewayResponsePayload::Runtime(snapshot) => {
             Json(serde_json::to_value(snapshot).expect("runtime snapshot serialized"))

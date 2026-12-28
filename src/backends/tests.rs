@@ -1472,6 +1472,106 @@ fn output_schema_rejects_non_conforming_content() {
 }
 
 #[test]
+fn an_output_schema_error_names_the_keyword_and_nothing_of_the_result() {
+    const SECRET: &str = "ssn-123-45-6789";
+    let field = |schema: serde_json::Value| {
+        serde_json::json!({
+            "type": "object",
+            "properties": { "id": schema }
+        })
+    };
+    let value = serde_json::json!({ "id": SECRET });
+    let key = serde_json::json!({ SECRET: 1 });
+    for (schema, content, says) in [
+        (
+            field(serde_json::json!({ "type": "integer" })),
+            &value,
+            r#"/properties/id/type: the value is not of type "integer""#,
+        ),
+        (
+            field(serde_json::json!({ "maxLength": 3 })),
+            &value,
+            "/properties/id/maxLength: the value is longer than 3 characters",
+        ),
+        (
+            field(serde_json::json!({ "pattern": "^[0-9]+$" })),
+            &value,
+            "/properties/id/pattern: the value does not match",
+        ),
+        (
+            field(serde_json::json!({ "enum": ["open"] })),
+            &value,
+            r#"/properties/id/enum: the value is not one of ["open"]"#,
+        ),
+        (
+            field(serde_json::json!({ "not": { "type": "string" } })),
+            &value,
+            "/properties/id/not: ",
+        ),
+        (
+            field(serde_json::json!({ "anyOf": [{ "type": "null" }] })),
+            &value,
+            "/properties/id/anyOf: the value is not valid under any",
+        ),
+        (
+            serde_json::json!({ "type": "object", "required": ["name"] }),
+            &value,
+            r#"/required: "name" is a required property"#,
+        ),
+        (
+            serde_json::json!({ "type": "object", "additionalProperties": false }),
+            &key,
+            "/additionalProperties: False schema does not allow the value",
+        ),
+        (
+            serde_json::json!({
+                "type": "object",
+                "properties": { "id": {} },
+                "additionalProperties": false
+            }),
+            &key,
+            "/additionalProperties: 1 properties are not in the schema",
+        ),
+        (
+            serde_json::json!({ "type": "object", "unevaluatedProperties": false }),
+            &key,
+            "/unevaluatedProperties: 1 properties are not in the schema",
+        ),
+        (
+            serde_json::json!({ "type": "object", "propertyNames": { "maxLength": 3 } }),
+            &key,
+            "the name of a property does not match the schema",
+        ),
+        (
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": { "type": "string" }
+            }),
+            &key,
+            r#"/additionalProperties/type: the value is not of type "string""#,
+        ),
+    ] {
+        let mut binding = http_post_binding("validated.tool");
+        binding.output_schema = Some(schema.clone());
+        let registry = CapabilityRegistry::new(
+            false,
+            DebugToolBackends::default(),
+            DebugToolExposure::default(),
+            &[binding],
+            &[],
+            &[],
+            &[],
+            None,
+        );
+        let error = registry
+            .validate_structured_output("validated.tool", &Some(content.clone()))
+            .expect_err("the content breaks the schema");
+        assert!(error.contains(says), "{schema}: {error}");
+        assert!(!error.contains(SECRET), "{schema}: {error}");
+    }
+}
+
+#[test]
 fn output_schema_passes_when_no_schema_defined() {
     let binding = http_post_binding("no.schema");
     let registry = CapabilityRegistry::new(

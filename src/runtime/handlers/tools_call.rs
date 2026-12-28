@@ -1231,11 +1231,23 @@ impl GatewayRuntime {
                         .arguments
                         .clone()
                         .unwrap_or(serde_json::json!({}));
-                    let transformed = self
+                    let Ok(transformed) = self
                         .plugin_registry
                         .apply_transforms_pre(&plugin_ctx, &current_args)
                         .boxed()
-                        .await;
+                        .await
+                    else {
+                        return self
+                            .finalize_untransformed_arguments(
+                                request_context,
+                                request_id,
+                                &params.name,
+                                &current_args,
+                                &plugin_gate_meta,
+                            )
+                            .boxed()
+                            .await;
+                    };
                     if transformed != current_args {
                         args_mutated = true;
                         let mut req = execution_request.clone();
@@ -1257,7 +1269,7 @@ impl GatewayRuntime {
                     && self.revalidate_mutated_tool_arguments
                     && let Err(validation_error) = self
                         .capability_registry
-                        .validate_tool_arguments(&params.name, &execution_request.arguments)
+                        .validate_rewritten_arguments(&params.name, &execution_request.arguments)
                 {
                     warn!(
                         request_id = %request_context.request_id,
@@ -1536,12 +1548,10 @@ impl GatewayRuntime {
                     let recorder_for_task = self.tool_call_recorder.clone();
                     let plugin_id_for_task = backend.to_owned();
                     let tool_name_for_task = params.name.clone();
-                    // Capture the schema registry so the spawned
-                    // task can enforce the tool's outputSchema on a
-                    // suspending-pipeline result before it becomes
-                    // the task's terminal envelope.
-                    let capability_registry_for_task =
-                        std::sync::Arc::clone(&self.capability_registry);
+                    // The checks that turn the run's result into the
+                    // task's, as for an inline answer.
+                    let result_exit = self.result_exit();
+                    let gate_meta_for_task = plugin_gate_meta.clone();
                     let request_id_for_task = request_context.request_id.as_str().to_owned();
                     let caller_subject_for_task =
                         request_context.identity.principal_id().map(str::to_owned);
@@ -1617,30 +1627,7 @@ impl GatewayRuntime {
                                 &*pipeline_store,
                                 pipeline_store::PipelineSurface::Tool,
                             ) {
-                                execution::PipelineOutcome::Complete(mut r) => {
-                                    // strict outputSchema parity with the
-                                    // direct path: fail the task closed if a
-                                    // declared outputSchema is violated.
-                                    if !r.is_error
-                                        && let Err(validation_err) = capability_registry_for_task
-                                            .validate_structured_output(
-                                                &tool_name_for_task,
-                                                &r.structured_content,
-                                            )
-                                    {
-                                        warn!(
-                                            task_id = %task_id_clone,
-                                            tool_name = %tool_name_for_task,
-                                            "structuredContent failed outputSchema validation, failing task"
-                                        );
-                                        r.structured_content = None;
-                                        r.is_error = true;
-                                        r.content.push(crate::protocol::ToolContent::text(format!(
-                                                        "tool '{tool_name_for_task}' declared an outputSchema but returned non-conforming structuredContent: {validation_err}"
-                                                    )));
-                                    }
-                                    r
-                                }
+                                execution::PipelineOutcome::Complete(r) => r,
                                 suspended @ (execution::PipelineOutcome::Suspended(_)
                                 | execution::PipelineOutcome::SuspendedMulti(_)) => {
                                     let server_requests = suspended.into_input_requests();
@@ -1730,10 +1717,28 @@ impl GatewayRuntime {
                                 }
                                 execution::PipelineOutcome::MissingCapability(missing) => {
                                     let _ = pipeline_store.delete_pipeline(&pipeline_id_for_task);
+                                    let error = match result_exit
+                                        .finish(
+                                            &ExitCall {
+                                                request_context: &exec_req.context,
+                                                tool_name: &tool_name_for_task,
+                                                arguments: exec_req.arguments.as_ref(),
+                                                execution_ms: dispatch_start.elapsed().as_millis()
+                                                    as u64,
+                                                gate_meta: &gate_meta_for_task,
+                                            },
+                                            missing.tool_error(),
+                                        )
+                                        .boxed()
+                                        .await
+                                    {
+                                        Ok(_) => missing.error_body(),
+                                        Err(refused) => refused.error,
+                                    };
                                     let _ = task_store.store_task_terminal(
                                         &task_id_clone,
                                         crate::protocol::TaskStatus::Failed,
-                                        task_store::TerminalEnvelope::error(missing.error_body()),
+                                        task_store::TerminalEnvelope::error(error),
                                     );
                                     return;
                                 }
@@ -1755,6 +1760,19 @@ impl GatewayRuntime {
                         let dispatch_duration = dispatch_start.elapsed();
                         let (sample_outcome, error_code, error_hash) =
                             cp_metrics::classify_result(&result);
+                        let outcome = result_exit
+                            .finish(
+                                &ExitCall {
+                                    request_context: &exec_req.context,
+                                    tool_name: &tool_name_for_task,
+                                    arguments: exec_req.arguments.as_ref(),
+                                    execution_ms: dispatch_duration.as_millis() as u64,
+                                    gate_meta: &gate_meta_for_task,
+                                },
+                                result,
+                            )
+                            .boxed()
+                            .await;
                         // The args were
                         // cloned at spawn time (above); serialize
                         // here under the cap, then serialize the
@@ -1768,7 +1786,7 @@ impl GatewayRuntime {
                                 (None, false)
                             };
                         let (resp_payload, resp_truncated) = if payload_capture_for_task {
-                            cp_metrics::serialize_result_payload(&result)
+                            cp_metrics::serialize_final_payload(&outcome)
                         } else {
                             (None, false)
                         };
@@ -1797,14 +1815,17 @@ impl GatewayRuntime {
                         // successful JSON-RPC response, so the task is
                         // `completed` with the tool result; `failed` is
                         // reserved for a JSON-RPC error.
-                        let result_json =
-                            serde_json::to_value(&result).unwrap_or(serde_json::json!({}));
-                        let envelope = task_store::TerminalEnvelope::success(result_json);
-                        let _ = task_store.store_task_terminal(
-                            &task_id_clone,
-                            crate::protocol::TaskStatus::Completed,
-                            envelope,
-                        );
+                        let (status, envelope) = match outcome {
+                            Ok(result) => (
+                                crate::protocol::TaskStatus::Completed,
+                                task_store::TerminalEnvelope::success(result),
+                            ),
+                            Err(refused) => (
+                                crate::protocol::TaskStatus::Failed,
+                                task_store::TerminalEnvelope::error(refused.error),
+                            ),
+                        };
+                        let _ = task_store.store_task_terminal(&task_id_clone, status, envelope);
                         // Emit the terminal status notification on the
                         // delivery bus. The task is owned by
                         // `task_owner_for_spawn`; the bus stays keyed on
@@ -1891,7 +1912,7 @@ impl GatewayRuntime {
                     );
                     let binding_elapsed = binding_start.elapsed().as_secs_f64();
                     match outcome {
-                        execution::PipelineOutcome::Complete(mut result) => {
+                        execution::PipelineOutcome::Complete(result) => {
                             let outcome_label = if result.is_error { "error" } else { "success" };
                             metrics::counter!(
                                 "mcpg_binding_executions_total",
@@ -1907,169 +1928,21 @@ impl GatewayRuntime {
                                 "outcome" => outcome_label,
                             )
                             .record(binding_elapsed);
-                            // strict outputSchema parity with the direct
-                            // path: a suspending pipeline that declared an
-                            // outputSchema must still return conforming
-                            // structuredContent or the call fails closed.
-                            if !result.is_error
-                                && let Err(validation_err) =
-                                    self.capability_registry.validate_structured_output(
-                                        &params.name,
-                                        &result.structured_content,
-                                    )
-                            {
-                                warn!(
-                                    request_id = %request_context.request_id,
-                                    tool_name = %params.name,
-                                    "structuredContent failed outputSchema validation, failing tool"
-                                );
-                                result.structured_content = None;
-                                result.is_error = true;
-                                result.content.push(crate::protocol::ToolContent::text(
-                                                format!(
-                                                    "tool '{}' declared an outputSchema but returned non-conforming structuredContent: {validation_err}",
-                                                    params.name,
-                                                ),
-                                            ));
-                            }
-                            // Post-dispatch plugin gate chain (pipeline path)
-                            let final_result = result;
-                            let execution_ms = (binding_elapsed * 1000.0) as u64;
-                            // A post-dispatch gate may rewrite the result via
-                            // Allow.modified_result. Captured here,
-                            // applied below before the result transform chain.
-                            let mut gate_modified_result: Option<serde_json::Value> = None;
-                            // Enter even with no gates loaded when the operator
-                            // wants `mcpg.tool.call.completed` records — the
-                            // empty-chain branch owns that emission.
-                            let has_gates = self.plugin_registry.has_tool_gate_plugins();
-                            if has_gates || self.plugin_registry.emits_tool_call_completed() {
-                                let plugin_ctx = mcpg_plugin_protocol::PluginContext {
-                                    request_id: request_context.request_id.as_str().to_owned(),
-                                    session_id: request_context.session_id.clone(),
-                                    tool_name: params.name.clone(),
-                                    identity: plugin_identity_from_request(request_context),
-                                    transport: transport_label(&request_context.transport)
-                                        .to_owned(),
-                                    surface: "tool".to_owned(),
-                                };
-                                // With no gates the chain never reads the result;
-                                // skip the serialization on the audit-only path.
-                                let result_json = if has_gates {
-                                    serde_json::to_value(&final_result)
-                                        .unwrap_or(serde_json::json!({}))
-                                } else {
-                                    serde_json::Value::Null
-                                };
-                                match self
-                                    .plugin_registry
-                                    .evaluate_tool_gates_post(
-                                        &plugin_ctx,
-                                        execution_request
-                                            .arguments
-                                            .as_ref()
-                                            .unwrap_or(&serde_json::json!({})),
-                                        &result_json,
-                                        execution_ms,
-                                        request_context.upstream_request_id.as_deref(),
-                                    )
-                                    .boxed()
-                                    .await
-                                {
-                                    mcpg_plugin_protocol::GateDecision::Allow {
-                                        modified_result,
-                                        ..
-                                    } => {
-                                        gate_modified_result = modified_result;
-                                    }
-                                    mcpg_plugin_protocol::GateDecision::Deny {
-                                        http_status,
-                                        code,
-                                        message,
-                                        error_data,
-                                    } => {
-                                        return protocol_http_error(
-                                            http_status,
-                                            Some(request_id),
-                                            code,
-                                            message,
-                                            error_data,
-                                        );
-                                    }
-                                    mcpg_plugin_protocol::GateDecision::Challenge {
-                                        http_status,
-                                        code,
-                                        message,
-                                        challenge_data,
-                                    } => {
-                                        return protocol_http_error(
-                                            http_status,
-                                            Some(request_id),
-                                            code,
-                                            message,
-                                            Some(challenge_data),
-                                        );
-                                    }
-                                    mcpg_plugin_protocol::GateDecision::PendingApproval {
-                                        approval_id,
-                                        ..
-                                    } => {
-                                        warn!(
-                                            request_id = %request_context.request_id,
-                                            tool_name = %params.name,
-                                            approval_id = %approval_id,
-                                            "post-dispatch tool gate returned PendingApproval; treating as deny (approvals only valid pre-dispatch)",
-                                        );
-                                        return protocol_http_error(
-                                            500,
-                                            Some(request_id),
-                                            -32603,
-                                            format!(
-                                                "tool '{}' post-dispatch gate returned invalid PendingApproval decision",
-                                                params.name,
-                                            ),
-                                            None,
-                                        );
-                                    }
-                                }
-                            }
-                            // Post-dispatch result transform chain (pipeline path).
-                            // A post-gate Allow.modified_result replaces the result
-                            // wholesale; otherwise serialize the backend result.
-                            let final_result_json = match gate_modified_result {
-                                Some(modified) => modified,
-                                None => serde_json::to_value(final_result)
-                                    .expect("tool call result serialized"),
-                            };
-                            let final_result_json = if self.plugin_registry.has_transform_plugins()
-                            {
-                                let plugin_ctx = mcpg_plugin_protocol::PluginContext {
-                                    request_id: request_context.request_id.as_str().to_owned(),
-                                    session_id: request_context.session_id.clone(),
-                                    tool_name: params.name.clone(),
-                                    identity: plugin_identity_from_request(request_context),
-                                    transport: transport_label(&request_context.transport)
-                                        .to_owned(),
-                                    surface: "tool".to_owned(),
-                                };
-                                self.plugin_registry
-                                    .apply_transforms_post(&plugin_ctx, &final_result_json)
-                                    .boxed()
-                                    .await
-                            } else {
-                                final_result_json
-                            };
-                            ProtocolHttpResponse {
-                                http_status: 200,
-                                response: ProtocolResponse::JsonRpcSuccess(JsonRpcSuccess {
-                                    jsonrpc: JSONRPC_VERSION,
-                                    id: request_id,
-                                    result: merge_plugin_gate_meta(
-                                        final_result_json,
-                                        &plugin_gate_meta,
-                                    ),
-                                }),
-                            }
+                            let outcome = self
+                                .result_exit()
+                                .finish(
+                                    &ExitCall {
+                                        request_context,
+                                        tool_name: &params.name,
+                                        arguments: execution_request.arguments.as_ref(),
+                                        execution_ms: (binding_elapsed * 1000.0) as u64,
+                                        gate_meta: &plugin_gate_meta,
+                                    },
+                                    result,
+                                )
+                                .boxed()
+                                .await;
+                            final_tool_response(request_id, outcome)
                         }
                         execution::PipelineOutcome::Suspended(server_request) => {
                             metrics::counter!(
@@ -2131,14 +2004,6 @@ impl GatewayRuntime {
                             // goes through the post-dispatch chain too: an audit
                             // trail that holds a pre record also gets its post
                             // record. A post gate that refuses answers instead.
-                            let refused = crate::protocol::ToolCallResult {
-                                content: vec![crate::protocol::ToolContent::text(
-                                    missing.message.clone(),
-                                )],
-                                structured_content: None,
-                                is_error: true,
-                                meta: None,
-                            };
                             let refused_args = execution_request
                                 .arguments
                                 .clone()
@@ -2149,7 +2014,7 @@ impl GatewayRuntime {
                                     request_id.clone(),
                                     &params.name,
                                     &refused_args,
-                                    refused,
+                                    missing.tool_error(),
                                     (binding_elapsed * 1000.0) as u64,
                                     &plugin_gate_meta,
                                 )
@@ -2399,14 +2264,29 @@ impl GatewayRuntime {
                     )
                     .record(binding_elapsed);
 
+                    let (sample_outcome, error_code, error_hash) =
+                        cp_metrics::classify_result(&result);
+                    let exit_outcome = self
+                        .result_exit()
+                        .finish(
+                            &ExitCall {
+                                request_context,
+                                tool_name: &params.name,
+                                arguments: execution_request.arguments.as_ref(),
+                                execution_ms: binding_duration.as_millis() as u64,
+                                gate_meta: &plugin_gate_meta,
+                            },
+                            result,
+                        )
+                        .boxed()
+                        .await;
+
                     // Ship per-call sample to CP via
                     // the registered recorder (no-op when no CP
                     // is attached). Privacy: only names + agg
                     // stats; no args/responses; error message
                     // travels as a BLAKE3 hash.
                     if let Some(started_at) = binding_started_at {
-                        let (sample_outcome, error_code, error_hash) =
-                            cp_metrics::classify_result(&result);
                         // Optional payload capture
                         // (Enterprise opt-in). Off by default;
                         // gated by `capture_payloads` runtime flag
@@ -2421,7 +2301,8 @@ impl GatewayRuntime {
                                     .as_ref()
                                     .map(cp_metrics::serialize_payload)
                                     .unwrap_or((None, false));
-                                let (resp, resp_t) = cp_metrics::serialize_result_payload(&result);
+                                let (resp, resp_t) =
+                                    cp_metrics::serialize_final_payload(&exit_outcome);
                                 (req, req_t, resp, resp_t)
                             } else {
                                 (None, false, None, false)
@@ -2448,155 +2329,10 @@ impl GatewayRuntime {
                             payload_truncated: req_truncated || resp_truncated,
                         });
                     }
-                    // strict outputSchema: MCP requires a
-                    // tool that declared an `outputSchema` to return
-                    // conforming structured output. Non-conforming
-                    // structuredContent fails the call with isError: true
-                    // so the contract violation is visible and
-                    // self-correctable rather than silently stripped.
-                    if !result.is_error
-                        && let Err(validation_err) = self
-                            .capability_registry
-                            .validate_structured_output(&params.name, &result.structured_content)
-                    {
-                        warn!(
-                            request_id = %request_context.request_id,
-                            tool_name = %params.name,
-                            "structuredContent failed outputSchema validation, failing tool"
-                        );
-                        result.structured_content = None;
-                        result.is_error = true;
-                        result.content.push(crate::protocol::ToolContent::text(
-                                            format!(
-                                                "tool '{}' declared an outputSchema but returned non-conforming structuredContent: {validation_err}",
-                                                params.name,
-                                            ),
-                                        ));
-                    }
-                    // Post-dispatch plugin gate chain (direct path)
-                    let final_result = result;
-                    let execution_ms = (binding_elapsed * 1000.0) as u64;
-                    // A post-dispatch gate may rewrite the result via
-                    // Allow.modified_result. Captured here,
-                    // applied below before the result transform chain.
-                    let mut gate_modified_result: Option<serde_json::Value> = None;
-                    // Enter even with no gates loaded when the operator
-                    // wants `mcpg.tool.call.completed` records — the
-                    // empty-chain branch owns that emission.
-                    let has_gates = self.plugin_registry.has_tool_gate_plugins();
-                    if has_gates || self.plugin_registry.emits_tool_call_completed() {
-                        let plugin_ctx = mcpg_plugin_protocol::PluginContext {
-                            request_id: request_context.request_id.as_str().to_owned(),
-                            session_id: request_context.session_id.clone(),
-                            tool_name: params.name.clone(),
-                            identity: plugin_identity_from_request(request_context),
-                            transport: transport_label(&request_context.transport).to_owned(),
-                            surface: "tool".to_owned(),
-                        };
-                        // With no gates the chain never reads the result;
-                        // skip the serialization on the audit-only path.
-                        let result_json = if has_gates {
-                            serde_json::to_value(&final_result).unwrap_or(serde_json::json!({}))
-                        } else {
-                            serde_json::Value::Null
-                        };
-                        match self
-                            .plugin_registry
-                            .evaluate_tool_gates_post(
-                                &plugin_ctx,
-                                execution_request
-                                    .arguments
-                                    .as_ref()
-                                    .unwrap_or(&serde_json::json!({})),
-                                &result_json,
-                                execution_ms,
-                                request_context.upstream_request_id.as_deref(),
-                            )
-                            .await
-                        {
-                            mcpg_plugin_protocol::GateDecision::Allow {
-                                modified_result, ..
-                            } => {
-                                gate_modified_result = modified_result;
-                            }
-                            mcpg_plugin_protocol::GateDecision::Deny {
-                                http_status,
-                                code,
-                                message,
-                                error_data,
-                            } => {
-                                return protocol_http_error(
-                                    http_status,
-                                    Some(request_id),
-                                    code,
-                                    message,
-                                    error_data,
-                                );
-                            }
-                            mcpg_plugin_protocol::GateDecision::Challenge {
-                                http_status,
-                                code,
-                                message,
-                                challenge_data,
-                            } => {
-                                return protocol_http_error(
-                                    http_status,
-                                    Some(request_id),
-                                    code,
-                                    message,
-                                    Some(challenge_data),
-                                );
-                            }
-                            mcpg_plugin_protocol::GateDecision::PendingApproval {
-                                approval_id,
-                                ..
-                            } => {
-                                warn!(
-                                    request_id = %request_context.request_id,
-                                    tool_name = %params.name,
-                                    approval_id = %approval_id,
-                                    "post-dispatch tool gate returned PendingApproval; treating as deny (approvals only valid pre-dispatch)",
-                                );
-                                return protocol_http_error(
-                                    500,
-                                    Some(request_id),
-                                    -32603,
-                                    format!(
-                                        "tool '{}' post-dispatch gate returned invalid PendingApproval decision",
-                                        params.name,
-                                    ),
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                    // Post-dispatch result transform chain (direct path).
-                    // A post-gate Allow.modified_result replaces the result
-                    // wholesale; otherwise serialize the backend result.
-                    let final_result_json = match gate_modified_result {
-                        Some(modified) => modified,
-                        None => {
-                            serde_json::to_value(final_result).expect("tool call result serialized")
-                        }
+                    let final_envelope = match exit_outcome {
+                        Ok(result) => result.into_value(),
+                        Err(refused) => return refused.into_response(request_id),
                     };
-                    let final_result_json = if self.plugin_registry.has_transform_plugins() {
-                        let plugin_ctx = mcpg_plugin_protocol::PluginContext {
-                            request_id: request_context.request_id.as_str().to_owned(),
-                            session_id: request_context.session_id.clone(),
-                            tool_name: params.name.clone(),
-                            identity: plugin_identity_from_request(request_context),
-                            transport: transport_label(&request_context.transport).to_owned(),
-                            surface: "tool".to_owned(),
-                        };
-                        self.plugin_registry
-                            .apply_transforms_post(&plugin_ctx, &final_result_json)
-                            .boxed()
-                            .await
-                    } else {
-                        final_result_json
-                    };
-                    let final_envelope =
-                        merge_plugin_gate_meta(final_result_json, &plugin_gate_meta);
                     // Idempotency COMPLETE — persist
                     // the terminal envelope for replay.
                     // Best-effort: a store failure

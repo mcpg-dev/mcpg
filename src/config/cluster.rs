@@ -52,7 +52,7 @@ pub struct ClusterConfig {
     /// `mcpg_cluster_backend_up` gauge + its alert, never on readiness.
     /// `degrade` adds an informational not-ready *check* to the readiness
     /// body but keeps `/ready` green (no LB flapping). `fail` makes
-    /// `/ready` return not-ready while the coordinator is unreachable
+    /// `/ready` answer 503 while the coordinator is unreachable
     /// (fail-closed). Gateway-only named field — kept out of the
     /// flattened plugin `config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,7 +154,9 @@ pub enum ClusterReadinessGate {
     /// coordinator is down, but keep the overall `/ready` status green.
     /// The default for every clustered (non-`single_node`) kind.
     Degrade,
-    /// `/ready` returns not-ready while the coordinator is unreachable.
+    /// `/ready` answers 503 while the coordinator is unreachable. The
+    /// replicas share the coordinator, so all of them can leave the load
+    /// balancer at the same moment.
     Fail,
 }
 

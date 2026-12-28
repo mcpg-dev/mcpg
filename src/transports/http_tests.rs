@@ -431,6 +431,148 @@ async fn a_licence_hold_or_a_failing_regate_degrades_readiness_and_health() {
     assert_eq!(probe(&attached, "/health").await["status"], "ok");
 }
 
+/// A coordinator store that answers a read while `up`.
+#[derive(Debug)]
+struct SwitchedKv {
+    up: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl mcpg_cluster_api::KeyValueStore for SwitchedKv {
+    async fn get(
+        &self,
+        _: &str,
+    ) -> Result<Option<mcpg_cluster_api::Entry>, mcpg_cluster_api::ClusterError> {
+        if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(None)
+        } else {
+            Err(mcpg_cluster_api::ClusterError::BackendUnavailable {
+                reason: "connection refused".to_owned(),
+            })
+        }
+    }
+    async fn put(
+        &self,
+        _: &str,
+        _: bytes::Bytes,
+        _: Option<std::time::Duration>,
+    ) -> Result<(), mcpg_cluster_api::ClusterError> {
+        unreachable!("the health probe only reads")
+    }
+    async fn put_if_absent(
+        &self,
+        _: &str,
+        _: bytes::Bytes,
+        _: Option<std::time::Duration>,
+    ) -> Result<bool, mcpg_cluster_api::ClusterError> {
+        unreachable!("the health probe only reads")
+    }
+    async fn delete(&self, _: &str) -> Result<bool, mcpg_cluster_api::ClusterError> {
+        unreachable!("the health probe only reads")
+    }
+    async fn list_page(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: usize,
+    ) -> Result<mcpg_cluster_api::KvPage, mcpg_cluster_api::ClusterError> {
+        unreachable!("the health probe only reads")
+    }
+    async fn expire(
+        &self,
+        _: &str,
+        _: Option<std::time::Duration>,
+    ) -> Result<bool, mcpg_cluster_api::ClusterError> {
+        unreachable!("the health probe only reads")
+    }
+    async fn incr(
+        &self,
+        _: &str,
+        _: i64,
+        _: Option<std::time::Duration>,
+    ) -> Result<i64, mcpg_cluster_api::ClusterError> {
+        unreachable!("the health probe only reads")
+    }
+}
+
+/// A load balancer and a kubelet read the code of a probe, not its body. Only
+/// the `fail` gate takes a replica out while the coordinator is away, the
+/// replica comes back by itself, and the liveness probe never fails.
+#[tokio::test]
+async fn the_code_of_ready_follows_the_readiness_gate() {
+    use crate::config::ClusterReadinessGate::{Degrade, Fail, Off};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let gated = |kind: &str, gate| {
+        let state = build_test_state();
+        let mut config = AppConfig::default();
+        config.cluster.kind = kind.to_owned();
+        config.cluster.readiness_gate = gate;
+        state.runtime.load().set_shared_services(Arc::new(
+            crate::runtime::shared_services::SharedServices::for_tests(Arc::new(config)),
+        ));
+        state
+    };
+    let probe = async |state: &AppState, path: &str| {
+        let response = router(state.clone(), "/health", "/mcp")
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let code = response.status().as_u16();
+        (code, response_json(response).await)
+    };
+    let default = gated("redis", None);
+
+    let up = Arc::new(AtomicBool::new(true));
+    let prober = GatewayRuntime::spawn_cluster_health_probe(
+        Arc::new(SwitchedKv { up: up.clone() }),
+        std::time::Duration::from_millis(5),
+    );
+    for answers in [true, false, true] {
+        up.store(answers, Ordering::SeqCst);
+        let check = if answers { "ready" } else { "not_ready" };
+        let probed = eventually(async || {
+            let (_, body) = probe(&default, "/ready").await;
+            let checks = body["checks"].as_array().unwrap();
+            checks
+                .iter()
+                .any(|c| c["name"] == "cluster_backend" && c["status"] == check)
+        })
+        .await;
+        assert!(probed, "the probe reports the coordinator as {check}");
+
+        let while_away = if answers {
+            (200, "ready")
+        } else {
+            (503, "not_ready")
+        };
+        for (kind, gate, (code, status)) in [
+            ("single_node", None, (200, "ready")),
+            ("redis", None, (200, "ready")),
+            ("redis", Some(Off), (200, "ready")),
+            ("redis", Some(Degrade), (200, "ready")),
+            ("redis", Some(Fail), while_away),
+        ] {
+            let case = format!("{kind}, {gate:?}, the coordinator answers: {answers}");
+            let state = gated(kind, gate);
+            let ready = probe(&state, "/ready").await;
+            assert_eq!(ready.0, code, "{case}: {}", ready.1);
+            assert_eq!(ready.1["status"], status, "{case}");
+            assert_eq!(probe(&state, "/health").await.0, 200, "{case}");
+            let config = AppConfig::default();
+            let admin = crate::admin::AdminService::new(
+                state.session_store.clone(),
+                state.runtime.clone(),
+                config.gateway.admin,
+                config.governance.audit.on_failure,
+                state.clone(),
+            );
+            assert_eq!(admin.readiness().ready, code == 200, "{case}");
+        }
+    }
+    prober.abort();
+}
+
 #[tokio::test]
 async fn runtime_route_returns_runtime_and_logging_facts() {
     let app = router(build_test_state(), "/health", "/mcp");
@@ -9561,10 +9703,10 @@ async fn an_anonymous_listen_keeps_a_row_only_while_its_stream_is_open() {
     );
 
     drop(listen);
-    for _ in 0..400 {
-        if runtime.session_store().active_session_count() == baseline {
-            break;
-        }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while runtime.session_store().active_session_count() != baseline
+        && std::time::Instant::now() < deadline
+    {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
     assert_eq!(
@@ -13435,6 +13577,9 @@ async fn discover_advertises_idempotency_only_while_it_is_on() {
 
 #[path = "http/personal_agent_operations_tests.rs"]
 mod personal_agent_operations;
+
+#[path = "http/result_exit_tests.rs"]
+mod result_exit;
 
 #[path = "http/skills_tests.rs"]
 mod skills;

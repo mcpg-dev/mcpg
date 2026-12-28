@@ -154,12 +154,33 @@ pub struct LocalFileConfig {
 impl Default for LocalFileConfig {
     fn default() -> Self {
         Self {
-            path: "./mcpg-audit.log".to_owned(),
+            path: default_path(),
             max_size_mb: 100,
             max_backups: 0,
             max_age_days: 0,
         }
     }
+}
+
+#[cfg(not(test))]
+fn default_path() -> String {
+    "./mcpg-audit.log".to_owned()
+}
+
+/// A file for each test, named after its thread. Tests that share the default
+/// file also share its one writer, and each waits for the disk sync of the
+/// events of all the others.
+#[cfg(test)]
+fn default_path() -> String {
+    let dir = std::env::temp_dir().join("mcpg-gateway-tests");
+    std::fs::create_dir_all(&dir).expect("create the audit log directory of the tests");
+    let test = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .replace("::", ".");
+    dir.join(format!("{test}.log"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 impl LocalFileConfig {

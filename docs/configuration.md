@@ -985,7 +985,7 @@ Top-level cluster config. The cluster plugin is the unified backbone for MCPG mu
 | `allow_insecure_transport` | boolean | `false` | Permit a plaintext (non-TLS) coordinator transport for a non-`single_node` coordinator. Defaults to `false`: `validate()` refuses a plaintext redis/nats coordinator at boot, because the coordinator carries all shared state (sessions, credentials, delivery) in clear. Set `true` ONLY for local/dev/CI. Gateway-only — NOT forwarded to the plugin (it is a named field, so serde keeps it out of `config`). |
 | `allow_plaintext_state` | boolean | `false` | Permit a clustered (non-`single_node`) coordinator WITHOUT `state_encryption_key_env`. Defaults to `false`: `validate()` refuses to boot clustered without a state key, because the coordinator would hold session/pipeline/credential-adjacent state in plaintext and cross-replica session continuity and resume (whose keys derive from the same material) stay off. Set `true` ONLY as a migration escape hatch — boot then logs a loud warning naming the degraded surfaces. Inert for `single_node`. Gateway-only named field — kept out of the flattened plugin `config`. |
 | `kind` | string | `"single_node"` |  |
-| `readiness_gate` | [`ClusterReadinessGate`](#clusterreadinessgate) (optional) |  | Whether coordinator health gates `/ready`. Unset means a kind-dependent default: `off` for `kind: single_node`, `degrade` for every other kind; an explicitly configured value always wins. `off` is fail-open: a coordinator outage is surfaced only via the `mcpg_cluster_backend_up` gauge + its alert, never on readiness. `degrade` adds an informational not-ready *check* to the readiness body but keeps `/ready` green (no LB flapping). `fail` makes `/ready` return not-ready while the coordinator is unreachable (fail-closed). Gateway-only named field — kept out of the flattened plugin `config`. |
+| `readiness_gate` | [`ClusterReadinessGate`](#clusterreadinessgate) (optional) |  | Whether coordinator health gates `/ready`. Unset means a kind-dependent default: `off` for `kind: single_node`, `degrade` for every other kind; an explicitly configured value always wins. `off` is fail-open: a coordinator outage is surfaced only via the `mcpg_cluster_backend_up` gauge + its alert, never on readiness. `degrade` adds an informational not-ready *check* to the readiness body but keeps `/ready` green (no LB flapping). `fail` makes `/ready` answer 503 while the coordinator is unreachable (fail-closed). Gateway-only named field — kept out of the flattened plugin `config`. |
 | `state_encryption_allow_plaintext_reads` | boolean | `false` | Tolerate plaintext (non-envelope) reads while `state_encryption_key_env` is set — a bounded migration window for rolling a key in across replicas. Default `false`: once a key is configured a plaintext value on the coordinator KV/bus is rejected (fail closed), so an unkeyed peer or attacker cannot inject unauthenticated capability state. Set `true` only transiently during a rollout; turn it off once every replica writes envelopes. Inert without `state_encryption_key_env`. Gateway-only named field — kept out of the flattened plugin `config`. |
 | `state_encryption_key_env` | string (optional) |  | Application-layer AEAD (XChaCha20-Poly1305) of ALL coordinator-backed *capability* state — sessions, delivery, cancellation, tasks, pipelines, idempotency, request-state, subscriptions, quota, and the approvals backstop — and the derivation source for the cross-replica session and resume keys. Names the **env var** holding a URL-safe-base64 32-byte key (the key itself never sits in the config artifact); generate one with `openssl rand -base64 32 \| tr '+/' '-_'`. Required for every non-`single_node` kind: `validate()` refuses a clustered coordinator without it unless `allow_plaintext_state: true`. Unset (single_node, or via the escape hatch) = plaintext serde on the wire/at-rest; confidentiality then rests on the transport guard. Values are sealed per-key/per-topic (swap-resistant); keys/topics stay cleartext for routing. Does NOT cover the credential cache — it has its own `encryption_key` under the credentials config. Gateway-only named field — kept out of the flattened plugin `config`. |
 | `state_encryption_key_id` | string (optional) |  | Key id (kid) stamped on state envelopes for rotation visibility. Defaults to `mcpg-cluster-state` when a key is configured. Inert without `state_encryption_key_env`. Gateway-only named field. |
@@ -1001,7 +1001,7 @@ How coordinator health affects `/ready`. When `cluster.readiness_gate` is unset 
 
 - **`degrade`** — Surface a not-ready *check* in the readiness body when the coordinator is down, but keep the overall `/ready` status green. The default for every clustered (non-`single_node`) kind.
 
-- **`fail`** — `/ready` returns not-ready while the coordinator is unreachable.
+- **`fail`** — `/ready` answers 503 while the coordinator is unreachable. The replicas share the coordinator, so all of them can leave the load balancer at the same moment.
 
 ### `ColumnFormat`
 
@@ -2159,6 +2159,7 @@ Configuration for a single plugin entry.
 
 | Field | Type | Default | Summary |
 | --- | --- | --- | --- |
+| `chain` | boolean (optional) |  | `transform` plugins only: whether the plugin joins the global transform chain, which runs on the arguments and the result of every tool call. Default `true`. Set `false` when only pipeline `plugin_transform` steps or event transforms use the plugin. |
 | `class` | string | `"tool_gate"` | Plugin class — the snake_case `PluginClass` variant the plugin implements. Must match the `class:` field in the plugin's own `plugin.yaml` manifest. Determines which plugin chain / slot the plugin is registered into. Valid values: `tool_gate`, `transform`, `identity_provider`, `backend`, `watch_strategy`, `http_route`, `audit_sink`, `store`, `cache`, `telemetry_sink`, `log_sink`, `metrics_sink`, `secret_provider`, `config_provider`, `transport`, `policy_engine`, `cluster`, `catalog_provider`, `credential_issuer`, `approval_notifier`, `content_store`. |
 | `config` | any |  | Plugin-specific configuration passed to the plugin instance. |
 | `disabled` | boolean | `false` | When `true`, the plugin entry is parsed + validated but not loaded at boot. Useful for keeping a plugin's config in source control while temporarily turning it off without removing the entry. Default `false`. |
@@ -2171,6 +2172,7 @@ Configuration for a single plugin entry.
 | `kind` | string | `"native"` | Plugin tier: `"native"` or `"wasm"`. |
 | `limits` | [`PluginResourceLimitsConfig`](#pluginresourcelimitsconfig) (optional) |  | Resource limits for Wasm plugins (ignored for native). |
 | `observability` | [`PluginObservabilityToggle`](#pluginobservabilitytoggle) (optional) |  | Per-plugin observability triad override. `inherit` (default), `replace`, or `tee` semantics for each signal independently. Absent = all signals inherit the global `observability.{logs,metrics,traces}` config. Routing is keyed by `module_path_prefix` from the plugin manifest — events from this plugin's crate get the override; events from gateway code about a plugin call stay on the global path. |
+| `on_error` | [`TransformOnErrorConfig`](#transformonerrorconfig) (optional) |  | `transform` plugins only: what the global transform chain does when this plugin gives no value, because it returned an error, panicked, timed out, or is disabled. `fail` (default) answers the call with an error: the backend is not called, or its result is withheld. `pass` logs a warning and goes on with the value the plugin was given. A pipeline step or an event transform always fails on an error. |
 | `ref` | string (optional) |  | Manifest id (artifact identity) — reverse-DNS, e.g. `dev.mcpg.policy.cedar`. Optional; defaults to `id` when absent. |
 | `signature` | [`SignatureConfig`](#signatureconfig) (optional) |  | Plugin signature checks. Consolidates the content hash, the per-entry-overridable verification policy, and the trusted Ed25519 keys this plugin's artifact must verify against (per-entry, no global trust pool). |
 | `source` | [`PluginSourceConfig`](#pluginsourceconfig) | (see type) | Source path or reference for the plugin artifact. |
@@ -2971,6 +2973,16 @@ Span lifecycle events (every `tracing::info_span!()` / `debug_span!()` and every
 | `propagate_context` | boolean | `true` | Propagate W3C trace context (`traceparent` / `tracestate`) headers to outbound binding calls. Defaults to `true` — downstream services join the same trace. |
 | `service_name` | string | `"mcpg"` | Service name advertised to OTel collectors. Default `"mcpg"`. |
 | `sinks` | array&lt;[`SinkConfig`](#sinkconfig)&gt; | `[]` | Sink fan-out. Each entry's `kind:` resolves to a built-in factory (`otlp`) or plugin id. Default: empty — operators add an `otlp` sink to ship to a collector. |
+
+### `TransformOnErrorConfig`
+
+`on_error:` of a transform plugin entry.
+
+**Variants:**
+
+- **`fail`** — The call gets an error and no value.
+
+- **`pass`** — The chain goes on with the value the plugin was given.
 
 ### `TransportMode`
 

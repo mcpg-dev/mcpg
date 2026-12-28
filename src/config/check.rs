@@ -141,11 +141,12 @@ pub fn run_code(args: Vec<String>) -> u8 {
                     return 1;
                 }
             }
-            let access_warnings = crate::config::access_posture_warnings(&cfg);
-            for warning in &access_warnings {
+            let mut warnings = crate::config::access_posture_warnings(&cfg);
+            warnings.extend(crate::config::transform_chain_warnings(&cfg));
+            for warning in &warnings {
                 eprintln!("  warning: {warning}");
             }
-            if deny_warnings && !access_warnings.is_empty() {
+            if deny_warnings && !warnings.is_empty() {
                 return 1;
             }
             0

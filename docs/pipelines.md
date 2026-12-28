@@ -200,7 +200,7 @@ Reshapes the pipeline context by invoking a named `transform` plugin, rather tha
     expression: '{ "orderIds": steps.fetch.output.orders.id, "total": $sum(steps.fetch.output.orders.amount) }'
 ```
 
-The plugin receives the full pipeline context — `steps.<id>.output`, `arguments`, `context.*`, `tool_name` (the same surface CEL sees) — and its output becomes the step's `output`. The transform plugin must be loaded in `plugins[]` (its id/alias is what `plugin:` references). A plugin error aborts the pipeline.
+The plugin receives the full pipeline context — `steps.<id>.output`, `arguments`, `context.*`, `tool_name` (the same surface CEL sees) — and its output becomes the step's `output`. The transform plugin must be loaded in `plugins[]` (its id/alias is what `plugin:` references). A plugin error aborts the pipeline. Set `chain: false` on that entry when only steps use the plugin: without it the plugin also runs on every tool call, with the entry's own `config`.
 
 ### Notification Steps (1)
 

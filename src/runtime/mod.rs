@@ -52,6 +52,7 @@ mod federation_glue;
 mod idempotency_ops;
 mod policy_eval;
 pub mod registry_sync;
+pub(crate) mod result_exit;
 mod sessions;
 pub mod subscriptions;
 mod types;
@@ -61,6 +62,8 @@ pub mod watch_engine;
 mod watch_fleet_tests;
 pub mod watch_shards;
 pub(crate) use delivery::ResumeRetry;
+pub use result_exit::FinalResult;
+pub(crate) use result_exit::{ExitCall, RefusedResult, final_tool_response};
 pub use types::*;
 pub(crate) use util::*;
 

@@ -994,6 +994,8 @@ fn entry_with_signature(
         granted_capabilities: Vec::new(),
         limits: None,
         enforce: true,
+        chain: None,
+        on_error: None,
         disabled: false,
         inline_dispatch: false,
         http_route: None,
@@ -1788,6 +1790,8 @@ fn ingress_stub_entry() -> crate::config::PluginEntryConfig {
         granted_capabilities: Vec::new(),
         limits: None,
         enforce: true,
+        chain: None,
+        on_error: None,
         disabled: false,
         inline_dispatch: false,
         http_route: None,
@@ -1936,7 +1940,6 @@ fn probe_rpc(answer: &serde_json::Value) -> serde_json::Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_native_transport_serves_mcp_through_the_gateway_router() {
     let Some(so) = http_transport_probe_cdylib() else {
-        eprintln!("skipped: this runner stages no http transport probe cdylib");
         return;
     };
     let dir = tempfile::tempdir().unwrap();
@@ -2099,7 +2102,6 @@ async fn run_probe(
 async fn a_transport_attested_peer_passes_require_authentication_and_an_anonymous_caller_does_not()
 {
     let Some(so) = http_transport_probe_cdylib() else {
-        eprintln!("skipped: this runner stages no http transport probe cdylib");
         return;
     };
     let peer = serde_json::json!({
@@ -3488,11 +3490,7 @@ mcp:
 /// The in-tree `dev.mcpg.testing.hello-native` cdylib, staged as runfiles by
 /// a sandboxed runner. `None` under `cargo test`, which stages no cdylib.
 fn hello_native_cdylib() -> Option<std::path::PathBuf> {
-    let rel = std::env::var("MCPG_TEST_HELLO_NATIVE_CDYLIB").ok()?;
-    let root = std::env::var("TEST_SRCDIR").ok()?;
-    let path = std::path::PathBuf::from(root).join(rel);
-    assert!(path.is_file(), "staged cdylib missing: {}", path.display());
-    Some(path)
+    staged_test_file("MCPG_TEST_HELLO_NATIVE_CDYLIB")
 }
 
 fn raw_native_entry_config(so: &std::path::Path, id: &str, reference: Option<&str>) -> AppConfig {
@@ -3513,7 +3511,6 @@ fn raw_native_entry_config(so: &std::path::Path, id: &str, reference: Option<&st
 #[tokio::test]
 async fn a_raw_native_cdylib_loads_only_as_the_plugin_its_entry_names() {
     let Some(so) = hello_native_cdylib() else {
-        eprintln!("skipped: this runner stages no hello-native cdylib");
         return;
     };
     const MANIFEST_ID: &str = "dev.mcpg.testing.hello-native";
@@ -3562,10 +3559,21 @@ async fn a_raw_native_cdylib_loads_only_as_the_plugin_its_entry_names() {
 }
 
 /// A file a sandboxed runner staged for this test under the runfiles path in
-/// `var`; `None` under `cargo test`.
+/// `var`. `None` under `cargo test`, which stages nothing: the caller returns,
+/// and the skip line goes past libtest's capture, so a passing run shows it. A
+/// sandboxed runner without the file fails the test.
 fn staged_test_file(var: &str) -> Option<std::path::PathBuf> {
-    let rel = std::env::var(var).ok()?;
-    let root = std::env::var("TEST_SRCDIR").ok()?;
+    use std::io::Write as _;
+    let Ok(root) = std::env::var("TEST_SRCDIR") else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED {}: cargo test stages no file for {var}",
+            std::thread::current().name().unwrap_or("a test")
+        );
+        return None;
+    };
+    let rel = std::env::var(var)
+        .unwrap_or_else(|_| panic!("{var} is not set: this runner stages no file for the test"));
     let path = std::path::PathBuf::from(root).join(rel);
     assert!(path.is_file(), "staged file missing: {}", path.display());
     Some(path)
@@ -3615,7 +3623,6 @@ async fn a_packaged_cdylib_loads_only_as_the_plugin_its_entry_names() {
         staged_test_file("MCPG_TEST_CACHE_MEMORY_CDYLIB"),
         staged_test_file("MCPG_TEST_CACHE_MEMORY_DESCRIPTOR"),
     ) else {
-        eprintln!("skipped: this runner stages no cache-memory cdylib");
         return;
     };
     const MANIFEST_ID: &str = "dev.mcpg.cache.memory";

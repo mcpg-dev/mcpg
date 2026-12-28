@@ -520,6 +520,34 @@ pub(crate) fn binding_type_label(route: &BackendInvocationRoute) -> String {
     }
 }
 
+/// The answer when a transform of a call's arguments failed. The backend was
+/// not called.
+pub(crate) fn untransformed_arguments_result(tool_name: &str) -> crate::protocol::ToolCallResult {
+    crate::protocol::ToolCallResult {
+        content: vec![crate::protocol::ToolContent::text(format!(
+            "Tool '{tool_name}' was not called: the gateway could not transform its arguments."
+        ))],
+        structured_content: None,
+        is_error: true,
+        meta: None,
+    }
+}
+
+/// The answer when a transform of a call's result failed. The backend can
+/// have run, so the text must not invite a repeat.
+pub(crate) fn untransformed_result(tool_name: &str) -> crate::protocol::ToolCallResult {
+    crate::protocol::ToolCallResult {
+        content: vec![crate::protocol::ToolContent::text(format!(
+            "The gateway withholds the result of tool '{tool_name}', because it could not \
+             transform it. The tool can have run and changed data, so do not repeat the call \
+             automatically."
+        ))],
+        structured_content: None,
+        is_error: true,
+        meta: None,
+    }
+}
+
 /// Merge payment receipt `_meta` into a serialized `ToolCallResult` JSON value.
 /// If `payment_meta` is `None`, returns the value unchanged.
 pub(crate) fn merge_plugin_gate_meta(

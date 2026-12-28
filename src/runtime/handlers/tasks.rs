@@ -66,7 +66,9 @@ mod tests {
         });
         let value = serde_json::to_value(task_status_notification(&record(
             crate::protocol::TaskStatus::Completed,
-            Some(TerminalEnvelope::success(result.clone())),
+            Some(TerminalEnvelope::success(
+                crate::runtime::FinalResult::for_test(result.clone()),
+            )),
         )))
         .unwrap();
         assert_eq!(value["params"]["status"], "completed");

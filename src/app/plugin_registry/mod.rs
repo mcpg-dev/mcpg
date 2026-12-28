@@ -119,6 +119,7 @@ pub(crate) async fn build_plugin_registry(
     oidc_resolver: Option<std::sync::Arc<crate::runtime::oidc::OidcOAuthResolver>>,
     withheld_backend_kinds: &std::collections::BTreeSet<String>,
 ) -> Result<PluginBundle> {
+    crate::config::warn_transform_chain(config);
     let mut registry = mcpg_plugin_host::PluginRegistry::new();
     registry.set_audit_node_id(crate::runtime::node_name().map(str::to_owned));
     registry.set_audit_request_policy(match config.governance.audit.on_failure {
@@ -1189,6 +1190,8 @@ pub(crate) async fn build_plugin_registry(
                                 config: plugin_cfg.clone(),
                                 inline_dispatch: entry.inline_dispatch,
                                 enforce: entry.enforce,
+                                class: entry.class.clone(),
+                                transform: entry.transform_options(),
                                 http_route: entities::native_http_route_overrides(entry),
                             },
                         )?;
@@ -1306,6 +1309,7 @@ pub(crate) async fn build_plugin_registry(
                             let entry_class = entry.class.clone();
                             let entry_config = entry.config.clone();
                             let entry_enforce = entry.enforce;
+                            let entry_transform = entry.transform_options();
                             let descriptor_class = descriptor.class;
                             let entry_id_for_err = entry.id.clone();
 
@@ -1330,10 +1334,12 @@ pub(crate) async fn build_plugin_registry(
                                                 wasm_engine,
                                                 artifact,
                                             )?;
-                                            registry.register_transform(
+                                            registry.register_transform_with_options(
+                                                None,
                                                 Box::new(p),
                                                 mcpg_plugin_protocol::PluginTier::Wasm,
                                                 entry_config,
+                                                entry_transform,
                                             )
                                         }
                                         PluginClass::IdentityProvider => {

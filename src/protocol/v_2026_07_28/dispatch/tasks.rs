@@ -339,7 +339,7 @@ pub(crate) fn fold_resume_outcome_onto_task(
                 let _ = task_store.store_task_terminal(
                     task_id,
                     crate::protocol::TaskStatus::Completed,
-                    TerminalEnvelope::success(result.clone()),
+                    TerminalEnvelope::success(crate::runtime::FinalResult::of_answer(success)),
                 );
             }
         }
@@ -401,7 +401,7 @@ pub(crate) fn task_record_to_wire_task(
     // `completed`) and `error` (on `failed`); the internal envelope
     // carries one or the other.
     let (result, error) = match record.terminal_envelope.as_ref() {
-        Some(TerminalEnvelope::Success { result }) => (Some(result.clone()), None),
+        Some(TerminalEnvelope::Success { result }) => (Some(result.as_value().clone()), None),
         Some(TerminalEnvelope::Error { error }) => (
             None,
             Some(serde_json::json!({

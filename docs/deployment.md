@@ -293,7 +293,7 @@ MCPG exposes three probe endpoints:
 | Endpoint | Purpose | Response |
 |----------|---------|----------|
 | `GET /health` | Liveness — process is alive | 200 with backend health status |
-| `GET /ready` | Readiness — accepting traffic | 200 when operational |
+| `GET /ready` | Readiness — accepting traffic | 200 when operational, 503 when not ready |
 | `GET /metrics` | Prometheus metrics | Prometheus text format |
 
 The Helm chart configures all three probes with sensible defaults. The startup probe allows up to 60 seconds (12 attempts × 5s) for initial bootstrap.

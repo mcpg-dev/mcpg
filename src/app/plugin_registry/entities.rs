@@ -29,6 +29,10 @@ pub(crate) struct NativeEntryOptions {
     pub inline_dispatch: bool,
     /// `false` puts tool gates in shadow mode (evaluate + log, Deny→Allow).
     pub enforce: bool,
+    /// The entry's `class:`.
+    pub class: String,
+    /// The entry's global-chain settings, for transforms.
+    pub transform: mcpg_plugin_host::TransformOptions,
     /// Per-entry `http_route` overrides. The registry still refuses
     /// `allow_path_override` unless the plugin declares the typed
     /// `HttpRouteServe` capability, so an unset value is the safe default.
@@ -105,11 +109,12 @@ pub(crate) fn register_native_entities(
                         svc.clone(),
                     )?;
                 adapter.set_inline_fast(opts.inline_dispatch);
-                registry.register_transform_with_alias(
+                registry.register_transform_with_options(
                     Some(registry_alias.clone()),
                     Box::new(adapter),
                     mcpg_plugin_protocol::PluginTier::Native,
                     opts.config.clone(),
+                    transform_options(opts, &exported_kinds(loaded)),
                 )?;
             }
             EntityRegistration::IdentityProvider { vtable, .. } => {
@@ -441,13 +446,39 @@ pub(crate) fn cross_check_descriptor_class(
     class: mcpg_plugin_protocol::PluginClass,
     loaded: &LoadedNativePlugin,
 ) -> Result<()> {
-    let exported: Vec<&str> = loaded
+    check_declared_class_is_exported(plugin_id, class, &exported_kinds(loaded))
+}
+
+fn exported_kinds(loaded: &LoadedNativePlugin) -> Vec<&'static str> {
+    loaded
         .registration
         .entities
         .iter()
         .map(|e| e.kind())
-        .collect();
-    check_declared_class_is_exported(plugin_id, class, &exported)
+        .collect()
+}
+
+/// The global-chain settings of one transform entity. A backend plugin can
+/// export its conversion as a transform too, for pipeline steps and events.
+/// An entry with `class: backend` configures the backend, not the transform,
+/// so the transform stays out of the chain. Beside every other class it is in
+/// the chain: a gate and a masking transform in one plugin both run.
+fn transform_options(
+    opts: &NativeEntryOptions,
+    exported: &[&str],
+) -> mcpg_plugin_host::TransformOptions {
+    if opts.class != "backend" || !exported.contains(&"backend") {
+        return opts.transform;
+    }
+    tracing::info!(
+        plugin = %opts.alias,
+        "the transform of this backend plugin is for pipeline steps and events only; an \
+         entry with `class: transform` puts it in the global transform chain"
+    );
+    mcpg_plugin_host::TransformOptions {
+        chain: false,
+        ..opts.transform
+    }
 }
 
 /// Kind-string half of [`cross_check_descriptor_class`], split out so the
@@ -469,8 +500,36 @@ fn check_declared_class_is_exported(
 
 #[cfg(test)]
 mod tests {
-    use super::check_declared_class_is_exported;
+    use super::{NativeEntryOptions, check_declared_class_is_exported, transform_options};
+    use mcpg_plugin_host::{TransformOnError, TransformOptions};
     use mcpg_plugin_protocol::PluginClass;
+
+    /// A transform is in the chain, with `fail`, whatever class its entry
+    /// names. Only the companion transform of a backend entry stays out.
+    #[test]
+    fn only_the_transform_of_a_backend_entry_stays_out_of_the_chain() {
+        let chain = |class: &str, exported: &[&str]| {
+            let opts = NativeEntryOptions {
+                alias: "dev.mcpg.test".to_owned(),
+                config: serde_json::Value::Null,
+                inline_dispatch: false,
+                enforce: true,
+                class: class.to_owned(),
+                transform: TransformOptions::default(),
+                http_route: Default::default(),
+            };
+            let options = transform_options(&opts, exported);
+            assert_eq!(options.on_error, TransformOnError::Fail);
+            options.chain
+        };
+        assert!(chain("transform", &["transform"]));
+        assert!(chain("tool_gate", &["transform"]), "the default class");
+        assert!(chain("tool_gate", &["tool_gate", "transform"]));
+        assert!(chain("tool_gate", &["backend", "transform"]));
+        assert!(chain("backend", &["tool_gate", "transform"]));
+        assert!(chain("transform", &["backend", "transform"]));
+        assert!(!chain("backend", &["backend", "transform"]));
+    }
 
     /// The descriptor's class must name one of the kinds the binary really
     /// exports — a multi-entity cdylib satisfies it via any of them.

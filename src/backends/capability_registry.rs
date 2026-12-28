@@ -657,15 +657,27 @@ impl CapabilityRegistry {
         tool_name: &str,
         arguments: &Option<Value>,
     ) -> Result<(), String> {
+        self.with_tool_validator(tool_name, |validator| {
+            Self::validate_arguments_with(validator, arguments)
+        })
+    }
+
+    /// Run `check` with the compiled `inputSchema` of a tool, native first. A
+    /// tool without one passes.
+    fn with_tool_validator(
+        &self,
+        tool_name: &str,
+        check: impl FnOnce(&jsonschema::Validator) -> Result<(), String>,
+    ) -> Result<(), String> {
         if let Some(validator) = self.schema_validators.get(tool_name) {
-            return Self::validate_arguments_with(validator, arguments);
+            return check(validator);
         }
         if self.tools.iter().any(|b| b.descriptor.name == tool_name) {
             return Ok(());
         }
         let federated = self.federated.load();
         match federated.tool_validators.get(tool_name) {
-            Some(validator) => Self::validate_arguments_with(validator, arguments),
+            Some(validator) => check(validator),
             None => Ok(()),
         }
     }
@@ -712,23 +724,33 @@ impl CapabilityRegistry {
         let Some(validator) = self.output_schema_validators.get(tool_name) else {
             return Ok(());
         };
-        if validator.validate(content).is_ok() {
+        if validator.is_valid(content) {
             return Ok(());
         }
-        let errors: Vec<String> = validator
-            .iter_errors(content)
-            .map(|e| {
-                if e.instance_path.as_str().is_empty() {
-                    e.to_string()
-                } else {
-                    format!("{}: {}", e.instance_path, e)
-                }
-            })
-            .collect();
         Err(format!(
             "structuredContent validation against outputSchema failed: {}",
-            errors.join("; ")
+            broken_keywords(validator, content)
         ))
+    }
+
+    /// Validate arguments that a plugin rewrote. The error text says nothing
+    /// about them, because the caller does not know what the plugin put there.
+    pub fn validate_rewritten_arguments(
+        &self,
+        tool_name: &str,
+        arguments: &Option<Value>,
+    ) -> Result<(), String> {
+        self.with_tool_validator(tool_name, |validator| {
+            let empty = Value::Object(serde_json::Map::new());
+            let args = arguments.as_ref().unwrap_or(&empty);
+            if validator.is_valid(args) {
+                return Ok(());
+            }
+            Err(format!(
+                "arguments validation failed: {}",
+                broken_keywords(validator, args)
+            ))
+        })
     }
 
     // `tools/list`, `prompts/list`, `resources/list`, and
@@ -1422,6 +1444,31 @@ pub(crate) fn compile_resource_template(
         parts,
         variables,
     })
+}
+
+/// What `instance` breaks in the schema, in the words of the schema: where the
+/// keyword is and what it wants. No value and no key of the instance is in the
+/// text, because its reader may not be allowed to see them.
+fn broken_keywords(validator: &jsonschema::Validator, instance: &Value) -> String {
+    use jsonschema::error::ValidationErrorKind as Kind;
+    let broken: Vec<String> = validator
+        .iter_errors(instance)
+        .map(|error| {
+            let wants = match &error.kind {
+                Kind::AdditionalProperties { unexpected }
+                | Kind::UnevaluatedProperties { unexpected } => {
+                    format!("{} properties are not in the schema", unexpected.len())
+                }
+                Kind::PropertyNames { .. } => {
+                    "the name of a property does not match the schema".to_owned()
+                }
+                Kind::FromUtf8 { .. } => "the decoded value is not UTF-8".to_owned(),
+                _ => error.masked_with("the value").to_string(),
+            };
+            format!("{}: {wants}", error.schema_path)
+        })
+        .collect();
+    broken.join("; ")
 }
 
 /// Build `ToolAnnotations` from binding config fields. Returns `None` if no

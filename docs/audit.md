@@ -310,12 +310,16 @@ trigger this event in addition to the generic
 | `mcpg.backend.executed` | backend dispatch succeeded (NATS / Kafka / SQL / webhook / LLM) | `backend://<kind>/<profile>` | Success |
 | `mcpg.backend.failed` | backend dispatch failed | `backend://<kind>/<profile>` | Failure |
 | `mcpg.transform.applied` | transform plugin returned `Modified` (pre or post) | `plugin://<plugin_id>` | Success |
+| `mcpg.transform.failed` | a transform of the global chain gave no value: an error, a panic, a timeout, or a disabled plugin | `plugin://<plugin_id>` | Failure |
 | `mcpg.http_route.dispatched` | HTTP-route plugin handled an override request | `http_route://<plugin_id>/<entity>` | Success / Denied / Failure |
 
 `backend.executed` / `.failed` carry `duration_ms`,
 `payload_bytes`, `response_bytes`. `transform.applied` carries
 `pre_hash` + `post_hash` (BLAKE3 of canonical JSON; auditors
 correlate against the call-logger lane for plaintext replay).
+`transform.failed` carries `phase` (`pre` or `post`) and `effect`:
+`stopped` when the call got an error, `passed` when it went on with
+the value the transform was given (`on_error: pass`).
 `http_route.dispatched` outcome derives from HTTP status: 2xx →
 Success, 4xx → Denied, 5xx → Failure.
 

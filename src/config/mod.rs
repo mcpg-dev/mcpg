@@ -96,8 +96,9 @@ pub use debug::{
     DebugToolExposureConfig, DebugToolsConfig,
 };
 pub use diagnostics::{
-    access_posture_warnings, reachable_trust_ceiling, trust_ceiling_remedy,
-    unreachable_trust_bindings, warn_access_posture, warn_unreachable_binding_trust,
+    access_posture_warnings, reachable_trust_ceiling, transform_chain_warnings,
+    trust_ceiling_remedy, unreachable_trust_bindings, warn_access_posture, warn_transform_chain,
+    warn_unreachable_binding_trust,
 };
 pub use events::{EventsAdvertiseLocation, EventsConfig};
 pub use feature_flags::FeatureFlagsConfig;
@@ -120,7 +121,8 @@ pub use plugins::{
     HealthProbeConfig, PluginEntryConfig, PluginHttpRouteConfig, PluginObservabilityToggle,
     PluginRegistryAuthConfig, PluginRegistryConfig, PluginRegistryMirrorConfig,
     PluginRegistryTlsConfig, PluginResourceLimitsConfig, PluginSourceConfig, SignalKind,
-    SignalToggle, SignatureConfig, SignaturePolicy, SinkMode, TrustedKeyConfig, validate_plugins,
+    SignalToggle, SignatureConfig, SignaturePolicy, SinkMode, TransformOnErrorConfig,
+    TrustedKeyConfig, validate_plugins,
 };
 pub use policy::{
     PolicyCacheConfig, PolicyConfig, ToolAccessPolicyConfig, ToolTrustRuleConfig, TrustLevelConfig,

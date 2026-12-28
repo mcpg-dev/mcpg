@@ -4128,6 +4128,8 @@ fn plugin_entries_reject_invalid_kind() {
         granted_capabilities: Vec::new(),
         limits: None,
         enforce: true,
+        chain: None,
+        on_error: None,
         disabled: false,
         inline_dispatch: false,
         http_route: None,
@@ -4136,6 +4138,52 @@ fn plugin_entries_reject_invalid_kind() {
     }];
     let err = crate::config::plugins::validate_plugins(&entries).unwrap_err();
     assert!(err.to_string().contains("native"), "got: {err}");
+}
+
+/// `chain` and `on_error` steer the global transform chain, so they are an
+/// error on every other class; their defaults are `true` and `fail`.
+#[test]
+fn plugin_entries_take_the_transform_keys_on_transforms_only() {
+    use mcpg_plugin_host::{TransformOnError, TransformOptions};
+    let entry = |class: &str, keys: &str| -> PluginEntryConfig {
+        serde_yaml::from_str(&format!(
+            "{{ id: com.test.t, class: {class}, source: {{ path: ./t.so }}{keys} }}"
+        ))
+        .expect("the entry parses")
+    };
+    for (keys, chain, on_error) in [
+        ("", true, TransformOnError::Fail),
+        (
+            ", on_error: fail, chain: true",
+            true,
+            TransformOnError::Fail,
+        ),
+        (", on_error: pass", true, TransformOnError::Pass),
+        (", chain: false", false, TransformOnError::Fail),
+    ] {
+        let entry = entry("transform", keys);
+        crate::config::plugins::validate_plugins(std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(
+            entry.transform_options(),
+            TransformOptions { chain, on_error },
+            "{keys}"
+        );
+    }
+    for (keys, key) in [
+        (", chain: true", "plugins[0].chain"),
+        (", on_error: pass", "plugins[0].on_error"),
+    ] {
+        let err = crate::config::plugins::validate_plugins(&[entry("tool_gate", keys)])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(key), "{err}");
+        assert!(err.contains("`class: transform` only"), "{err}");
+    }
+    let unknown = serde_yaml::from_str::<PluginEntryConfig>(
+        "{ id: com.test.t, class: transform, source: { path: ./t.so }, on_error: ignore }",
+    )
+    .unwrap_err();
+    assert!(unknown.to_string().contains("ignore"), "{unknown}");
 }
 
 /// An unstripped scheme is read as a registry HOST — a colon in the first
@@ -4157,6 +4205,8 @@ fn plugin_entries_reject_an_unsupported_oci_scheme() {
         granted_capabilities: Vec::new(),
         limits: None,
         enforce: true,
+        chain: None,
+        on_error: None,
         disabled: false,
         inline_dispatch: false,
         http_route: None,
@@ -4193,6 +4243,8 @@ fn plugin_entries_reject_invalid_class() {
         granted_capabilities: Vec::new(),
         limits: None,
         enforce: true,
+        chain: None,
+        on_error: None,
         disabled: false,
         inline_dispatch: false,
         http_route: None,
@@ -4223,6 +4275,8 @@ fn plugin_entries_accept_valid_entries() {
             granted_capabilities: Vec::new(),
             limits: None,
             enforce: true,
+            chain: None,
+            on_error: None,
             disabled: false,
             inline_dispatch: false,
             http_route: None,
@@ -4247,6 +4301,8 @@ fn plugin_entries_accept_valid_entries() {
                 timeout_ms: Some(100),
             }),
             enforce: true,
+            chain: None,
+            on_error: None,
             disabled: false,
             inline_dispatch: false,
             http_route: None,
@@ -4300,6 +4356,8 @@ fn plugin_entries_accept_every_canonical_plugin_class() {
             granted_capabilities: Vec::new(),
             limits: None,
             enforce: true,
+            chain: None,
+            on_error: None,
             disabled: false,
             inline_dispatch: false,
             http_route: None,
@@ -4336,6 +4394,8 @@ fn plugin_entries_reject_legacy_class_forms() {
             granted_capabilities: Vec::new(),
             limits: None,
             enforce: true,
+            chain: None,
+            on_error: None,
             disabled: false,
             inline_dispatch: false,
             http_route: None,
@@ -4368,6 +4428,8 @@ fn plugin_entries_accept_explicit_ref() {
         granted_capabilities: Vec::new(),
         limits: None,
         enforce: true,
+        chain: None,
+        on_error: None,
         disabled: false,
         inline_dispatch: false,
         http_route: None,
@@ -4394,6 +4456,8 @@ fn plugin_entries_reject_non_reverse_dns_ref() {
         granted_capabilities: Vec::new(),
         limits: None,
         enforce: true,
+        chain: None,
+        on_error: None,
         disabled: false,
         inline_dispatch: false,
         http_route: None,
@@ -4426,6 +4490,8 @@ fn plugin_entries_reject_duplicate_alias() {
             granted_capabilities: Vec::new(),
             limits: None,
             enforce: true,
+            chain: None,
+            on_error: None,
             disabled: false,
             inline_dispatch: false,
             http_route: None,
@@ -4446,6 +4512,8 @@ fn plugin_entries_reject_duplicate_alias() {
             granted_capabilities: Vec::new(),
             limits: None,
             enforce: true,
+            chain: None,
+            on_error: None,
             disabled: false,
             inline_dispatch: false,
             http_route: None,
