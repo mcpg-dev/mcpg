@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 # ─────────────────────────────────────────────────────────────────────────────
-# Publish the model-context-protocol-gateway npm suite from published release
-# artifacts.
+# Pack and publish the model-context-protocol-gateway npm suite from published
+# release artifacts.
+#
+#   publish-npm-suite.sh pack      assemble every package and `npm pack` it
+#   publish-npm-suite.sh publish   upload the files that `pack` left
+#
+# test-npm-suite.sh runs between the two, on the same files.
 #
 # Runs in the public mcpg repository. Every binary comes from a GitHub
 # Release of its own repository — nothing is built here, so what npm serves
@@ -9,24 +14,26 @@
 # package per target (@mcpg-dev/cli-<platform>) plus the
 # model-context-protocol-gateway launcher package.
 #
-#   VERSION       suite version; default: this repository's latest release
-#   NPM_DIST_TAG  dist-tag for publish (default: the version's channel —
-#                 `rc` for 0.1.0-rc.2, `latest` for 0.1.0)
-#   DRY_RUN       true (default) = assemble + `npm pack` only; false = publish
+#   VERSION       pack: suite version; default: this repository's latest release
+#   OUT_DIR       default dist-npm; `pack` leaves there the .tgz files,
+#                 packages.tsv (name, version, file; the launcher last) and
+#                 commands.tsv (command, the version it must print)
+#   NPM_DIST_TAG  publish: dist-tag (default: the version's channel — `rc` for
+#                 0.1.0-rc.2, `latest` for 0.1.0)
 #
-# Auth: npm trusted publishing (GitHub OIDC), else the ambient npm config
-# (NODE_AUTH_TOKEN via setup-node). An OIDC credential covers `npm publish`
-# only, so every dist-tag a release needs rides on the publish itself.
-# All six platforms are required: a missing sibling asset fails the publish
+# Auth: npm trusted publishing (GitHub OIDC). An OIDC credential covers
+# `npm publish` only, so every dist-tag a release needs rides on the publish
+# itself.
+# All six platforms are required: a missing sibling asset fails the pack
 # rather than shipping a package that silently lacks a binary.
 # ─────────────────────────────────────────────────────────────────────────────
 set -euo pipefail
 
 ORG="mcpg-dev"
 LAUNCHER="model-context-protocol-gateway"
-DRY_RUN="${DRY_RUN:-true}"
-NPM_DIST_TAG="${NPM_DIST_TAG:-}"
 OUT_DIR="${OUT_DIR:-$PWD/dist-npm}"
+PACKAGES="$OUT_DIR/packages.tsv"
+COMMANDS="$OUT_DIR/commands.tsv"
 
 # The PUBLIC suite: every member's source and releases are public. The
 # control-plane server and the inspector are distributed on the private
@@ -67,43 +74,6 @@ latest_release() { # <repo> → version (no leading v)
     | python3 -c 'import sys,json;print(json.load(sys.stdin)[0]["tag_name"].lstrip("v"))'
 }
 
-if [ -z "${VERSION:-}" ]; then
-  VERSION="$(latest_release mcpg)"
-fi
-[ -n "$VERSION" ] || { echo "::error::publish-npm-suite: could not determine version"; exit 1; }
-if [ -z "$NPM_DIST_TAG" ]; then
-  case "$VERSION" in
-    *-*) NPM_DIST_TAG="${VERSION#*-}"; NPM_DIST_TAG="${NPM_DIST_TAG%%.*}" ;;
-    *)   NPM_DIST_TAG="latest" ;;
-  esac
-fi
-
-has_stable() { # <package> → 0 when npm lists a version without a prerelease part
-  # A single version prints as a string, an unknown package as an error object.
-  npm view "$1" versions --json 2>/dev/null \
-    | python3 -c 'import sys,json
-d=json.load(sys.stdin)
-d=[d] if isinstance(d,str) else d if isinstance(d,list) else []
-sys.exit(0 if any("-" not in v for v in d) else 1)' 2>/dev/null
-}
-
-# Sibling binaries ride each repository's own latest release — the projects
-# version independently, and the packages record the suite (mcpg) version.
-declare -A PROJ_VERSION=( [mcpg]="$VERSION" )
-for proj in "${SUITE[@]}"; do
-  [ "$proj" = "mcpg" ] && continue
-  PROJ_VERSION[$proj]="$(latest_release "$proj")"
-  [ -n "${PROJ_VERSION[$proj]}" ] || { echo "::error::no release found for ${proj}"; exit 1; }
-done
-echo "[suite] versions: $(for p in "${SUITE[@]}"; do printf '%s=%s ' "$p" "${PROJ_VERSION[$p]}"; done)"
-
-rm -rf "$OUT_DIR"; mkdir -p "$OUT_DIR/pkgs" "$OUT_DIR/dl"
-
-# Every public suite binary is Apache-2.0, so the packaged license is this
-# repository's own LICENSE, verbatim.
-LICENSE_SRC="$OUT_DIR/LICENSE.md"
-cp LICENSE "$LICENSE_SRC"
-
 fetch_binary() { # <proj> <triple> <dest-dir>
   local proj="$1" triple="$2" dest="$3"
   local ver="${PROJ_VERSION[$proj]}"
@@ -123,86 +93,86 @@ fetch_binary() { # <proj> <triple> <dest-dir>
   install -m 0755 "$x/${stem}/${exe}" "$dest/${exe}"
 }
 
-publish_one() { # <pkg-dir> <name>
-  local dir="$1" name="$2"
-  ( cd "$dir" && npm pack --pack-destination "$OUT_DIR" >/dev/null )
-  if [ "$DRY_RUN" = "false" ]; then
-    if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
-      # A version number is never reusable on npm, so an existing one is
-      # either this release (a re-run) or a foreign publish that would
-      # silently stand in for it.
-      local repo
-      repo="$(npm view "${name}@${VERSION}" repository.url 2>/dev/null || true)"
-      case "$repo" in
-        *github.com/${ORG}/mcpg*)
-          echo "[suite] ${name}@${VERSION} already published — skipping"
-          return 0 ;;
-        *)
-          echo "::error::${name}@${VERSION} exists on npm but was not published from ${ORG}/mcpg (repository: ${repo:-none}); npm never reuses a version, so release a later one"
-          return 1 ;;
-      esac
-    fi
-    # A prerelease takes `latest` only while the package has no stable
-    # version: `npm install <name>` must resolve the newest release until GA,
-    # and a stable release once one exists.
-    local tag="$NPM_DIST_TAG" tags="$NPM_DIST_TAG"
-    if [ "$NPM_DIST_TAG" != "latest" ] && ! has_stable "$name"; then
-      tag="latest"
-    fi
-    ( cd "$dir" && npm publish --tag "$tag" --access public --provenance )
-    if [ "$tag" != "$NPM_DIST_TAG" ]; then
-      # The channel tag needs a token; without one `latest` already
-      # resolves this version.
-      if npm dist-tag add "${name}@${VERSION}" "$NPM_DIST_TAG" >/dev/null 2>&1; then
-        tags="${NPM_DIST_TAG}, latest"
-      else
-        echo "::warning::${name}@${VERSION}: dist-tag ${NPM_DIST_TAG} not set (no token for dist-tag); latest points at it"
-        tags="latest"
-      fi
-    fi
-    echo "[suite] published ${name}@${VERSION} (dist-tags ${tags})"
-  else
-    echo "[suite] DRY_RUN — packed ${name}@${VERSION}"
-  fi
+pack_one() { # <pkg-dir> <name>
+  local dir="$1" name="$2" file
+  # `npm pkg fix` makes the corrections that `npm publish` would make on its
+  # own, so the tested manifest is the published one.
+  file="$(cd "$dir" && npm pkg fix >/dev/null && npm pack --loglevel=error --pack-destination "$OUT_DIR" | tail -1)"
+  [ -f "$OUT_DIR/$file" ] || { echo "::error::npm pack left no file for ${name}"; return 1; }
+  printf '%s\t%s\t%s\n' "$name" "$VERSION" "$file" >> "$PACKAGES"
+  echo "[suite] packed ${name}@${VERSION}"
 }
 
-built=()
-for triple in "${TRIPLES[@]}"; do
-  suffix="${NPM_SUFFIX[$triple]}"
-  name="@mcpg-dev/cli-${suffix}"
-  dir="$OUT_DIR/pkgs/cli-${suffix}"
-  mkdir -p "$dir/bin"
+pack_suite() {
+  VERSION="${VERSION:-$(latest_release mcpg)}"
+  [ -n "$VERSION" ] || { echo "::error::publish-npm-suite: could not determine version"; exit 1; }
+
+  # Sibling binaries ride each repository's own latest release — the projects
+  # version independently, and the packages record the suite (mcpg) version.
+  declare -gA PROJ_VERSION=( [mcpg]="$VERSION" )
+  local proj
   for proj in "${SUITE[@]}"; do
-    fetch_binary "$proj" "$triple" "$dir/bin"
+    [ "$proj" = "mcpg" ] && continue
+    PROJ_VERSION[$proj]="$(latest_release "$proj")"
+    [ -n "${PROJ_VERSION[$proj]}" ] || { echo "::error::no release found for ${proj}"; exit 1; }
   done
-  cp "$LICENSE_SRC" "$dir/LICENSE.md"
-  {
-    printf '{\n'
-    printf '  "name": "%s",\n' "$name"
-    printf '  "version": "%s",\n' "$VERSION"
-    printf '  "description": "mcpg CLI suite binaries (%s)",\n' "$suffix"
-    printf '  "license": "Apache-2.0",\n'
-    printf '  "repository": { "type": "git", "url": "https://github.com/mcpg-dev/mcpg" },\n'
-    printf '  "os": ["%s"],\n' "${NPM_OS[$triple]}"
-    printf '  "cpu": ["%s"],\n' "${NPM_CPU[$triple]}"
-    if [ -n "${NPM_LIBC[$triple]:-}" ]; then
-      printf '  "libc": ["%s"],\n' "${NPM_LIBC[$triple]}"
-    fi
-    printf '  "files": ["bin/", "LICENSE.md"]\n'
-    printf '}\n'
-  } > "$dir/package.json"
-  publish_one "$dir" "$name"
-  built+=("$suffix")
-done
+  echo "[suite] versions: $(for p in "${SUITE[@]}"; do printf '%s=%s ' "$p" "${PROJ_VERSION[$p]}"; done)"
 
-[ "${#built[@]}" -eq "${#TRIPLES[@]}" ] || { echo "::error::incomplete platform set"; exit 1; }
+  rm -rf "$OUT_DIR"; mkdir -p "$OUT_DIR/pkgs" "$OUT_DIR/dl"
+  for proj in "${SUITE[@]}"; do
+    printf '%s\t%s\n' "$proj" "${PROJ_VERSION[$proj]}" >> "$COMMANDS"
+  done
 
-# ── launcher package ────────────────────────────────────────────────────────
-meta="$OUT_DIR/pkgs/cli"
-mkdir -p "$meta/bin"
-cp .github/npm/launcher.mjs "$meta/bin/launcher.mjs"
-cp "$LICENSE_SRC" "$meta/LICENSE.md"
-cat > "$meta/README.md" <<EOF
+  # Every public suite binary is Apache-2.0, so the packaged license is this
+  # repository's own LICENSE, verbatim.
+  local license="$OUT_DIR/LICENSE.md"
+  cp LICENSE "$license"
+
+  local built=() triple suffix name dir
+  for triple in "${TRIPLES[@]}"; do
+    suffix="${NPM_SUFFIX[$triple]}"
+    name="@mcpg-dev/cli-${suffix}"
+    dir="$OUT_DIR/pkgs/cli-${suffix}"
+    mkdir -p "$dir/bin"
+    for proj in "${SUITE[@]}"; do
+      fetch_binary "$proj" "$triple" "$dir/bin"
+    done
+    cp "$license" "$dir/LICENSE.md"
+    {
+      printf '{\n'
+      printf '  "name": "%s",\n' "$name"
+      printf '  "version": "%s",\n' "$VERSION"
+      printf '  "description": "mcpg CLI suite binaries (%s)",\n' "$suffix"
+      printf '  "license": "Apache-2.0",\n'
+      printf '  "repository": { "type": "git", "url": "https://github.com/mcpg-dev/mcpg" },\n'
+      printf '  "os": ["%s"],\n' "${NPM_OS[$triple]}"
+      printf '  "cpu": ["%s"],\n' "${NPM_CPU[$triple]}"
+      if [ -n "${NPM_LIBC[$triple]:-}" ]; then
+        printf '  "libc": ["%s"],\n' "${NPM_LIBC[$triple]}"
+      fi
+      printf '  "files": ["bin/", "LICENSE.md"]\n'
+      printf '}\n'
+    } > "$dir/package.json"
+    pack_one "$dir" "$name"
+    built+=("$suffix")
+  done
+  [ "${#built[@]}" -eq "${#TRIPLES[@]}" ] || { echo "::error::incomplete platform set"; exit 1; }
+
+  # ── launcher package ──────────────────────────────────────────────────────
+  local meta="$OUT_DIR/pkgs/cli" command i sep
+  mkdir -p "$meta/bin"
+  cp .github/npm/launcher.mjs "$meta/bin/launcher.mjs"
+  # Each command file names its binary. The scripts that npm writes on Windows
+  # and pnpm writes everywhere run that file by its path, so the name the user
+  # typed is not visible to it. The command named like the package runs `mcpg`,
+  # so `npx model-context-protocol-gateway` has a command to pick on every npm.
+  for command in "${SUITE[@]}" "$LAUNCHER"; do
+    proj="$command"; [ "$command" = "$LAUNCHER" ] && proj="mcpg"
+    printf '#!/usr/bin/env node\nimport { run } from "./launcher.mjs";\n\nrun("%s");\n' "$proj" \
+      > "$meta/bin/${command}.mjs"
+  done
+  cp "$license" "$meta/LICENSE.md"
+  cat > "$meta/README.md" <<EOF
 # Model Context Protocol Gateway
 
 The [mcpg](https://mcpg.dev) MCP gateway CLI suite — \`mcpg\`,
@@ -218,32 +188,91 @@ runs \`mcpg\`.
 
 The matching platform binary package installs via optionalDependencies; the
 \`--omit=optional\` install flag therefore breaks this package by design.
+On Alpine Linux the binaries need \`libgcc\` (\`apk add libgcc\`).
 EOF
-{
-  printf '{\n'
-  printf '  "name": "%s",\n' "$LAUNCHER"
-  printf '  "version": "%s",\n' "$VERSION"
-  printf '  "description": "Model Context Protocol Gateway — the mcpg CLI suite (prebuilt binaries)",\n'
-  printf '  "keywords": ["mcp", "model-context-protocol", "mcp-gateway", "gateway", "mcpg"],\n'
-  printf '  "license": "Apache-2.0",\n'
-  printf '  "homepage": "https://mcpg.dev",\n'
-  printf '  "repository": { "type": "git", "url": "https://github.com/mcpg-dev/mcpg" },\n'
-  printf '  "type": "module",\n'
-  printf '  "engines": { "node": ">=18" },\n'
-  printf '  "bin": {\n'
-  printf '    "mcpg": "bin/launcher.mjs",\n'
-  printf '    "mcpg-config": "bin/launcher.mjs",\n'
-  printf '    "mcpg-cloud": "bin/launcher.mjs",\n'
-  printf '    "mcpg-plugin": "bin/launcher.mjs",\n'
-  printf '    "%s": "bin/launcher.mjs"\n' "$LAUNCHER"
-  printf '  },\n'
-  printf '  "optionalDependencies": {\n'
-  for i in "${!built[@]}"; do
-    sep=","; [ "$i" -eq $(( ${#built[@]} - 1 )) ] && sep=""
-    printf '    "@mcpg-dev/cli-%s": "%s"%s\n' "${built[$i]}" "$VERSION" "$sep"
-  done
-  printf '  },\n'
-  printf '  "files": ["bin/", "README.md", "LICENSE.md"]\n'
-  printf '}\n'
-} > "$meta/package.json"
-publish_one "$meta" "$LAUNCHER"
+  {
+    printf '{\n'
+    printf '  "name": "%s",\n' "$LAUNCHER"
+    printf '  "version": "%s",\n' "$VERSION"
+    printf '  "description": "Model Context Protocol Gateway — the mcpg CLI suite (prebuilt binaries)",\n'
+    printf '  "keywords": ["mcp", "model-context-protocol", "mcp-gateway", "gateway", "mcpg"],\n'
+    printf '  "license": "Apache-2.0",\n'
+    printf '  "homepage": "https://mcpg.dev",\n'
+    printf '  "repository": { "type": "git", "url": "https://github.com/mcpg-dev/mcpg" },\n'
+    printf '  "type": "module",\n'
+    printf '  "engines": { "node": ">=18" },\n'
+    printf '  "bin": {\n'
+    for command in "${SUITE[@]}"; do
+      printf '    "%s": "bin/%s.mjs",\n' "$command" "$command"
+    done
+    printf '    "%s": "bin/%s.mjs"\n' "$LAUNCHER" "$LAUNCHER"
+    printf '  },\n'
+    printf '  "optionalDependencies": {\n'
+    for i in "${!built[@]}"; do
+      sep=","; [ "$i" -eq $(( ${#built[@]} - 1 )) ] && sep=""
+      printf '    "@mcpg-dev/cli-%s": "%s"%s\n' "${built[$i]}" "$VERSION" "$sep"
+    done
+    printf '  },\n'
+    printf '  "files": ["bin/", "README.md", "LICENSE.md"]\n'
+    printf '}\n'
+  } > "$meta/package.json"
+  pack_one "$meta" "$LAUNCHER"
+}
+
+has_stable() { # <package> → 0 when npm lists a version without a prerelease part
+  # A single version prints as a string, an unknown package as an error object.
+  npm view "$1" versions --json 2>/dev/null \
+    | python3 -c 'import sys,json
+d=json.load(sys.stdin)
+d=[d] if isinstance(d,str) else d if isinstance(d,list) else []
+sys.exit(0 if any("-" not in v for v in d) else 1)' 2>/dev/null
+}
+
+publish_one() { # <name> <version> <file>
+  local name="$1" version="$2" file="$3" channel repo
+  if npm view "${name}@${version}" version >/dev/null 2>&1; then
+    # A version number is never reusable on npm, so an existing one is
+    # either this release (a re-run) or a foreign publish that would
+    # silently stand in for it.
+    repo="$(npm view "${name}@${version}" repository.url 2>/dev/null || true)"
+    case "$repo" in
+      *github.com/${ORG}/mcpg*)
+        echo "[suite] ${name}@${version} already published — skipping"
+        return 0 ;;
+      *)
+        echo "::error::${name}@${version} exists on npm but was not published from ${ORG}/mcpg (repository: ${repo:-none}); npm never reuses a version, so release a later one"
+        return 1 ;;
+    esac
+  fi
+  channel="${NPM_DIST_TAG:-}"
+  if [ -z "$channel" ]; then
+    case "$version" in
+      *-*) channel="${version#*-}"; channel="${channel%%.*}" ;;
+      *)   channel="latest" ;;
+    esac
+  fi
+  # A prerelease takes `latest` only while the package has no stable
+  # version: `npm install <name>` must resolve the newest release until GA,
+  # and a stable release once one exists.
+  local tag="$channel"
+  if [ "$channel" != "latest" ] && ! has_stable "$name"; then
+    tag="latest"
+  fi
+  npm publish "$OUT_DIR/$file" --tag "$tag" --access public --provenance
+  echo "[suite] published ${name}@${version} (dist-tag ${tag})"
+}
+
+publish_suite() {
+  local name version file count=0
+  while IFS=$'\t' read -r name version file; do
+    publish_one "$name" "$version" "$file" </dev/null
+    count=$((count + 1))
+  done < "$PACKAGES"
+  [ "$count" -eq $(( ${#TRIPLES[@]} + 1 )) ] || { echo "::error::incomplete package set: ${count}"; exit 1; }
+}
+
+case "${1:-}" in
+  pack)    pack_suite ;;
+  publish) publish_suite ;;
+  *)       echo "usage: publish-npm-suite.sh pack|publish" >&2; exit 2 ;;
+esac

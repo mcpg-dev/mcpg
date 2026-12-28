@@ -12,10 +12,9 @@
 # `release` trigger serves releases published by hand.
 #
 # Publishing needs the repository variable OSS_NPM_PUBLISH set 'true';
-# without it the run assembles and dry-packs only. npm authenticates the
-# publish by trusted publishing (GitHub OIDC): every package names this
-# repository, this file and the `release` environment as its publisher.
-# NPM_TOKEN, when set, is the fallback npm uses if the OIDC exchange fails.
+# without it the run packs and tests only. npm authenticates the publish by
+# trusted publishing (GitHub OIDC): every package names this repository, this
+# file and the `release` environment as its publisher.
 
 name: Publish npm suite
 
@@ -32,7 +31,7 @@ on:
         type: string
         default: ""
       dry_run:
-        description: "assemble + pack only, no publish"
+        description: "pack + test only, no publish"
         type: boolean
         default: false
 
@@ -44,34 +43,19 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  pack:
     # A red Release run keeps its record a draft, so there is nothing to ship
     # yet. The run completes again after its failed jobs pass.
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # The trusted-publisher entries on npm name this environment.
-    environment: release
-    permissions:
-      contents: read
-      id-token: write # trusted publishing + provenance
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
         with:
-          node-version: 22
-          registry-url: https://registry.npmjs.org
-          scope: "@mcpg-dev"
-      # Trusted publishing needs npm >= 11.5.1 and Node >= 22.14; `22`
-      # resolves to the newest 22.x.
-      - name: npm with trusted publishing
-        run: |
-          set -euo pipefail
-          npm install -g npm@^11.5.1
-          echo "node $(node --version), npm $(npm --version)"
-      - name: Assemble + publish
+          node-version: 26.15.1
+      - name: Pack
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           RELEASE_REF: ${{ github.event.workflow_run.head_branch }}
@@ -83,19 +67,69 @@ jobs:
             VERSION="${RELEASE_REF#v}"
           fi
           export VERSION
-          DRY=true
-          if [ "${{ vars.OSS_NPM_PUBLISH }}" = "true" ] \
-            && [ "${{ inputs.dry_run }}" != "true" ]; then
-            DRY=false
-          else
-            echo "::notice::dry run (gates unset or dry_run requested)"
-          fi
-          DRY_RUN="$DRY" bash .github/scripts/publish-npm-suite.sh
-      - name: Upload packages (inspection)
-        if: ${{ !cancelled() }}
+          bash .github/scripts/publish-npm-suite.sh pack
+      - name: Hand the packed files to the next jobs
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: npm-suite-packages
-          path: dist-npm/*.tgz
-          if-no-files-found: ignore
+          path: |
+            dist-npm/*.tgz
+            dist-npm/*.tsv
+          if-no-files-found: error
           retention-days: 3
+
+  # A version on npm cannot be replaced, so the packed files are installed and
+  # started on every platform of the suite before any of them is uploaded.
+  test:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,    images: "node:26-slim node:26-alpine" }
+          - { os: ubuntu-24.04-arm, images: "node:26-slim node:26-alpine" }
+          - { os: windows-latest,   images: "" }
+          - { os: macos-latest,     images: "" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: 26.15.1
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: npm-suite-packages
+          path: dist-npm
+      - name: Install and start every command
+        shell: bash
+        run: sh .github/scripts/test-npm-suite.sh ${{ matrix.images }}
+
+  publish:
+    needs: test
+    if: ${{ vars.OSS_NPM_PUBLISH == 'true' && !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The trusted-publisher entries on npm name this environment.
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # trusted publishing + provenance
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version: 26.15.1
+          registry-url: https://registry.npmjs.org
+          scope: "@mcpg-dev"
+      # Trusted publishing needs npm >= 11.5.1. The npm is the one that the
+      # exact Node release contains: this job can publish, so it installs
+      # nothing from a registry.
+      - name: Versions
+        run: echo "node $(node --version), npm $(npm --version)"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: npm-suite-packages
+          path: dist-npm
+      - name: Publish the tested files
+        run: bash .github/scripts/publish-npm-suite.sh publish
