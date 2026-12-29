@@ -52,6 +52,11 @@ impl GatewayRuntime {
         listeners.extend(self.session_fleet.listen(Arc::downgrade(self)));
     }
 
+    #[cfg(test)]
+    pub(crate) fn hears_the_fleet(&self) -> bool {
+        !self.cluster_listeners.lock().unwrap().is_empty()
+    }
+
     /// Stop hearing the fleet: a runtime a reload retired acts on nothing
     /// more, and its subscriptions end before its coordinator does.
     pub(crate) async fn stop_cluster_listeners(&self) {
@@ -281,6 +286,18 @@ impl GatewayRuntime {
     /// here is cheap.
     pub fn plugin_registry_arc(&self) -> std::sync::Arc<mcpg_plugin_host::PluginRegistry> {
         std::sync::Arc::clone(&self.plugin_registry)
+    }
+
+    /// Keeps the plugins of a replaced runtime running while a task that
+    /// does not hold the runtime uses them.
+    pub(crate) fn hold_plugins(&self) -> Arc<()> {
+        Arc::clone(&self.plugin_use)
+    }
+
+    /// Whether anything but the caller still uses this runtime. Once a
+    /// reload has replaced it, `false` is final.
+    pub(crate) fn in_use(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) > 1 || Arc::strong_count(&self.plugin_use) > 1
     }
 
     /// Shared handle to the built-in pre-dispatch policy gate (trust

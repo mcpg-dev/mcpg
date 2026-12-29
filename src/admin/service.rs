@@ -602,6 +602,7 @@ impl AdminService {
             prev_config_sha256: prev_sha,
             next_config_sha256: next_sha_owned,
             error: err_msg,
+            stopping: outcome.is_err_and(|e| e.is::<crate::app::GatewayStopping>()),
         }
     }
 }
@@ -813,6 +814,9 @@ pub struct ReloadResult {
     pub next_config_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Refused because the gateway stops; the config was not looked at.
+    #[serde(skip)]
+    pub stopping: bool,
 }
 
 // ---------------------------------------------------------------------------

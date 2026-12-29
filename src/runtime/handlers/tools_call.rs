@@ -1589,7 +1589,9 @@ impl GatewayRuntime {
                     let owner_principal_for_task =
                         request_context.identity.principal_id().map(str::to_owned);
                     let usage_charger_for_task = self.usage_charger();
+                    let plugins_for_task = self.hold_plugins();
                     tokio::spawn(async move {
+                        let _plugins = plugins_for_task;
                         let _cleanup =
                             scopeguard_cancellation(tokens_registry, task_id_for_cleanup);
                         // Drop the concurrency permit only when the

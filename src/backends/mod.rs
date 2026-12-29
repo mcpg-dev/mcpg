@@ -8,6 +8,7 @@ pub mod capability_registry;
 pub use mcpg_mcp_wire::descriptors;
 pub mod federation;
 pub mod host;
+pub(crate) mod plugin_set;
 pub mod routes;
 
 pub use self::descriptors::*;

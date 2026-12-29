@@ -253,6 +253,15 @@ async fn watch_running_licence(
 static AGENT_SHUTDOWN: std::sync::OnceLock<mcpg_control_plane_client::AgentShutdown> =
     std::sync::OnceLock::new();
 
+/// Ask the CP agent to ship its buffered usage without a wait. No-op when the
+/// gateway is not CP-attached.
+pub fn flush_usage() {
+    #[cfg(feature = "cp-attached")]
+    if let Some(agent) = AGENT_SHUTDOWN.get() {
+        agent.flush_usage();
+    }
+}
+
 /// Ask the CP agent to ship whatever it still has buffered, and wait up to
 /// `timeout` for it to finish. No-op when the gateway is not CP-attached.
 ///

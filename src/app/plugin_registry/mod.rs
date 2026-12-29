@@ -119,8 +119,26 @@ pub(crate) async fn build_plugin_registry(
     oidc_resolver: Option<std::sync::Arc<crate::runtime::oidc::OidcOAuthResolver>>,
     withheld_backend_kinds: &std::collections::BTreeSet<String>,
 ) -> Result<PluginBundle> {
+    build_plugin_registry_in(
+        &mut mcpg_plugin_host::PluginRegistry::new(),
+        config,
+        jwt_verifier,
+        oidc_resolver,
+        withheld_backend_kinds,
+    )
+    .await
+}
+
+/// [`build_plugin_registry`] in a registry of the caller: on an error it
+/// keeps the plugins loaded so far, and the caller shuts them down.
+pub(crate) async fn build_plugin_registry_in(
+    registry: &mut mcpg_plugin_host::PluginRegistry,
+    config: &mut AppConfig,
+    jwt_verifier: Option<&crate::runtime::identity::JwtVerifier>,
+    oidc_resolver: Option<std::sync::Arc<crate::runtime::oidc::OidcOAuthResolver>>,
+    withheld_backend_kinds: &std::collections::BTreeSet<String>,
+) -> Result<PluginBundle> {
     crate::config::warn_transform_chain(config);
-    let mut registry = mcpg_plugin_host::PluginRegistry::new();
     registry.set_audit_node_id(crate::runtime::node_name().map(str::to_owned));
     registry.set_audit_request_policy(match config.governance.audit.on_failure {
         crate::config::AuditOnFailure::FailClosed => mcpg_plugin_host::AuditEmitPolicy::FailClosed,
@@ -179,7 +197,7 @@ pub(crate) async fn build_plugin_registry(
     // Real backends (Vault / AWS-SM) ship as separate plugins.
     {
         let env_plugin = crate::builtins::secret_env::EnvSecretProvider::new();
-        mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry).register(
+        mcpg_plugin_host::FirstPartyRegistrar::new(registry).register(
             crate::builtins::secret_env::DESCRIPTOR_YAML,
             &[],
             (),
@@ -189,7 +207,7 @@ pub(crate) async fn build_plugin_registry(
             },
         )?;
         let file_plugin = crate::builtins::secret_file::FileSecretProvider::new();
-        mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry).register(
+        mcpg_plugin_host::FirstPartyRegistrar::new(registry).register(
             crate::builtins::secret_file::DESCRIPTOR_YAML,
             &[],
             (),
@@ -218,7 +236,7 @@ pub(crate) async fn build_plugin_registry(
     // ConfigMaps / AWS AppConfig) ship as separate plugins.
     {
         let plugin = crate::builtins::config_file::FileConfigProvider::new();
-        mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry).register(
+        mcpg_plugin_host::FirstPartyRegistrar::new(registry).register(
             crate::builtins::config_file::DESCRIPTOR_YAML,
             &[],
             (),
@@ -291,7 +309,7 @@ pub(crate) async fn build_plugin_registry(
                  valid PolicyDocument"
             })?
         };
-        mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry).register(
+        mcpg_plugin_host::FirstPartyRegistrar::new(registry).register(
             crate::builtins::policy_yaml_rules::DESCRIPTOR_YAML,
             &[],
             (),
@@ -324,7 +342,7 @@ pub(crate) async fn build_plugin_registry(
         && traces_plugin_kinds.contains(crate::builtins::telemetry_debug::PLUGIN_ID)
     {
         let plugin = crate::builtins::telemetry_debug::DebugTelemetrySink::new();
-        mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry).register(
+        mcpg_plugin_host::FirstPartyRegistrar::new(registry).register(
             crate::builtins::telemetry_debug::DESCRIPTOR_YAML,
             &[],
             (),
@@ -347,7 +365,7 @@ pub(crate) async fn build_plugin_registry(
         let plugin = crate::builtins::log_stderr_json::StderrJsonLogSink::new(
             mcpg_plugin_protocol::logs::LogLevel::Info,
         );
-        mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry).register(
+        mcpg_plugin_host::FirstPartyRegistrar::new(registry).register(
             crate::builtins::log_stderr_json::DESCRIPTOR_YAML,
             &[],
             (),
@@ -368,7 +386,7 @@ pub(crate) async fn build_plugin_registry(
     // it to namespaces via `plugins.caches.<namespace>`.
     {
         let plugin = crate::builtins::cache_memory::MemoryCache::new();
-        mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry).register(
+        mcpg_plugin_host::FirstPartyRegistrar::new(registry).register(
             crate::builtins::cache_memory::DESCRIPTOR_YAML,
             &[],
             (),
@@ -385,7 +403,7 @@ pub(crate) async fn build_plugin_registry(
     // entity-kind path).
     {
         let plugin = crate::builtins::store_memory::MemoryStore::new();
-        mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry).register(
+        mcpg_plugin_host::FirstPartyRegistrar::new(registry).register(
             crate::builtins::store_memory::DESCRIPTOR_YAML,
             &[],
             (),
@@ -462,7 +480,7 @@ pub(crate) async fn build_plugin_registry(
             max_age_days = sink_config.max_age_days,
             "opened built-in audit local-file sink"
         );
-        mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry).register(
+        mcpg_plugin_host::FirstPartyRegistrar::new(registry).register(
             crate::builtins::audit_local_file::DESCRIPTOR_YAML,
             &[],
             (),
@@ -508,7 +526,7 @@ pub(crate) async fn build_plugin_registry(
                     allow_path_override: h.allow_path_override,
                 })
                 .unwrap_or_default();
-            mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry).register(
+            mcpg_plugin_host::FirstPartyRegistrar::new(registry).register(
                 crate::builtins::http_status::DESCRIPTOR_YAML,
                 &[],
                 (),
@@ -874,7 +892,7 @@ pub(crate) async fn build_plugin_registry(
         for entry in resolved_entries.iter_mut() {
             let report = crate::config::resolver::resolve_config_value(
                 &mut entry.config,
-                &registry,
+                registry,
                 &secrets,
             )
             .await
@@ -1010,7 +1028,7 @@ pub(crate) async fn build_plugin_registry(
                 // operator had specified `source.path: <pulled>`.
                 let patched = patch_entry_with_local_path(entry, pulled);
                 load_packaged_plugin(
-                    &mut registry,
+                    registry,
                     &patched,
                     &config.gateway.plugin_registry,
                     revocation_list.clone(),
@@ -1032,7 +1050,7 @@ pub(crate) async fn build_plugin_registry(
                 .is_some_and(|p| p.ends_with(".zip"))
             {
                 load_packaged_plugin(
-                    &mut registry,
+                    registry,
                     entry,
                     &config.gateway.plugin_registry,
                     revocation_list.clone(),
@@ -1081,6 +1099,7 @@ pub(crate) async fn build_plugin_registry(
                                 &verify_opts,
                                 derive_ffi_limits_for_entry(entry),
                             )?;
+                            keep_library_loaded(artifact_path, &fresh);
                             info!(
                                 plugin_alias = %entry.id,
                                 path = %path,
@@ -1142,7 +1161,7 @@ pub(crate) async fn build_plugin_registry(
                         // is unloaded when `loaded` drops out of
                         // scope.
                         enforce_plugin_registration_policy(
-                            &registry,
+                            registry,
                             &loaded,
                             plugin_cfg.clone(),
                             &entry.id,
@@ -1182,7 +1201,7 @@ pub(crate) async fn build_plugin_registry(
                             mcpg_plugin_host::credential_resolver::collect_cred_refs(&entry.config),
                         );
                         entities::register_native_entities(
-                            &mut registry,
+                            registry,
                             &loaded,
                             svc,
                             &entities::NativeEntryOptions {
@@ -1313,7 +1332,7 @@ pub(crate) async fn build_plugin_registry(
                             let descriptor_class = descriptor.class;
                             let entry_id_for_err = entry.id.clone();
 
-                            mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry)
+                            mcpg_plugin_host::FirstPartyRegistrar::new(registry)
                                 .register_with_descriptor(&descriptor, &entry.granted_capabilities, (), move |registry, _host| {
                                     use mcpg_plugin_protocol::PluginClass;
                                     match descriptor_class {
@@ -1419,7 +1438,7 @@ pub(crate) async fn build_plugin_registry(
         // binding's profile registers via the same path) and before the
         // capability registry is built downstream (so they appear in
         // tools/list). On reload this re-runs against the fresh config.
-        let synthetic = expand_openapi_bindings(config, &registry).await?;
+        let synthetic = expand_openapi_bindings(config, registry).await?;
         config.mcp.capabilities.tools.extend(synthetic.tools);
         config
             .mcp
@@ -1564,7 +1583,7 @@ pub(crate) async fn build_plugin_registry(
             // subscription scopes eviction to those URIs — identical to
             // the SQL/HTTP static paths.
             let report =
-                crate::config::resolver::resolve_config_value(&mut spec, &registry, &secrets)
+                crate::config::resolver::resolve_config_value(&mut spec, registry, &secrets)
                     .await
                     .map_err(|e| {
                         anyhow::anyhow!(
@@ -1691,7 +1710,7 @@ pub(crate) async fn build_plugin_registry(
                 ));
             }
             let report =
-                crate::config::resolver::resolve_config_value(&mut spec, &registry, &secrets)
+                crate::config::resolver::resolve_config_value(&mut spec, registry, &secrets)
                     .await
                     .map_err(|e| {
                         anyhow::anyhow!(
@@ -1794,7 +1813,7 @@ pub(crate) async fn build_plugin_registry(
     {
         if config.cluster.is_single_node() {
             let plugin = crate::builtins::cluster_single_node::SingleNodeClusterBackend::new();
-            mcpg_plugin_host::FirstPartyRegistrar::new(&mut registry).register(
+            mcpg_plugin_host::FirstPartyRegistrar::new(registry).register(
                 crate::builtins::cluster_single_node::DESCRIPTOR_YAML,
                 &[],
                 (),
@@ -1870,7 +1889,7 @@ pub(crate) async fn build_plugin_registry(
         .with_context(|| "auto-binding config_provider schemes")?;
 
     let authorization_server =
-        crate::config::resolver::resolve_authorization_server(config, &registry, &secrets).await?;
+        crate::config::resolver::resolve_authorization_server(config, registry, &secrets).await?;
 
     // Opt-in post-boot env scrub (`server.scrub_process_env_after_boot`): all
     // config-origin secret resolution is now done (plugin entries + bindings +
@@ -1927,7 +1946,7 @@ pub(crate) async fn build_plugin_registry(
     let policy_chain = build_policy_chain(
         &config.governance.policy.engine,
         &config.plugins,
-        &registry,
+        registry,
         &config.cluster.kind,
     )?;
     info!(
@@ -1986,7 +2005,7 @@ pub(crate) async fn build_plugin_registry(
     // (dynamic config can contain secrets the operator routed
     // through config_provider).
     let config_overlay_outcome =
-        config_overlay::apply_config_overlay(&registry, &config.gateway.config_overlay)
+        config_overlay::apply_config_overlay(registry, &config.gateway.config_overlay)
             .await
             .with_context(|| {
                 "applying plugins.config_overlay — each URI must use a scheme \
@@ -2029,15 +2048,11 @@ pub(crate) async fn build_plugin_registry(
     //   2. a coordinator is actually registered
     // Either condition false → drop to plain `Local` with a log
     // line so the operator's choice is visible in startup output.
-    let credential_cache = build_credential_cache(&config.credentials, &registry).await?;
+    let credential_cache = build_credential_cache(&config.credentials, registry).await?;
 
-    let content_stores = build_storages_registry(config, &registry).await?;
     let response_cache = build_response_cache(&config.storage.response_cache);
-    let response_cache_overrides = build_binding_cache_overrides(
-        config,
-        &response_cache_default_max_bytes(config),
-        &mut registry,
-    )?;
+    let response_cache_overrides =
+        build_binding_cache_overrides(config, &response_cache_default_max_bytes(config), registry)?;
 
     // Build the runtime quota gate (rate
     // limits / budgets / concurrency) when the feature is on AND
@@ -2045,15 +2060,19 @@ pub(crate) async fn build_plugin_registry(
     // ref. Off-feature, empty registry, AND no per-binding refs →
     // `None`, dispatch hook short-circuits.
     #[cfg(feature = "governance-quotas")]
-    let quota_gate = build_quota_gate(config, &registry).await?;
+    let quota_gate = build_quota_gate(config, registry).await?;
+
+    // The last step that can fail: the content stores are not in `registry`,
+    // so an error after them would leave them open.
+    let content_stores = build_storages_registry(config, registry).await?;
 
     // Observability sinks name a plugin id; nothing links those plugins, so a
     // config that enables a sink without a matching `plugins[]` entry would
     // otherwise export nothing and say nothing. Name the gap instead.
-    warn_unregistered_observability_sinks(config, &registry);
+    warn_unregistered_observability_sinks(config, registry);
 
     Ok(PluginBundle {
-        registry,
+        registry: std::mem::take(registry),
         backend_late_host,
         host_services_late,
         config_overlay: config_overlay_outcome,

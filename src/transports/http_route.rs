@@ -189,7 +189,7 @@ async fn dispatch_inner(
     // the principal_id from a header if present, falling back to
     // anonymous (system) actor.
     let actor: Option<mcpg_plugin_protocol::PluginIdentity> = None;
-    let registry = state.runtime.load().plugin_registry_arc();
+    let runtime = state.runtime.load_full();
     let response = dispatch_inner_impl(&state, &plugin_id, &entity_name, subpath, req).await;
     let status = response.status().as_u16();
     let elapsed = started_at.elapsed();
@@ -208,7 +208,7 @@ async fn dispatch_inner(
         elapsed.as_millis() as u64,
     );
     tokio::spawn(async move {
-        let _ = registry.emit_audit_event(&event).await;
+        let _ = runtime.plugin_registry().emit_audit_event(&event).await;
     });
     response
 }

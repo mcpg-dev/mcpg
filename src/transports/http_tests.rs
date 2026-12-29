@@ -911,6 +911,89 @@ async fn a_reload_applies_the_list_page_size() {
     );
 }
 
+/// The call keeps the plugins it runs in, and they are freed when it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_that_runs_across_a_reload_gets_its_answer() {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("listener bound");
+    let addr = listener.local_addr().expect("local addr");
+    let (called_tx, called) = tokio::sync::oneshot::channel();
+    let (answer, answer_rx) = std::sync::mpsc::channel::<()>();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept connection");
+        let mut buffer = [0_u8; 1024];
+        let _ = stream.read(&mut buffer).expect("read request");
+        called_tx.send(()).expect("the test waits");
+        answer_rx.recv_timeout(LIMIT).expect("the reload ends");
+        let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"slow\":\"yes\"}";
+        stream.write_all(response).expect("write response");
+    });
+    let config = |page: u32| {
+        format!(
+            r#"
+observability: {{ logs: {{ enabled: false }} }}
+gateway: {{ server: {{ bind_address: "127.0.0.1:0", allow_private_backends: true }} }}
+mcp:
+  list_page_size: {page}
+  capabilities:
+    tools:
+      - name: slow
+        description: Answers late.
+        governance: {{ minimum_trust: unauthenticated }}
+        backend: {{ kind: http, url: "http://{addr}/slow", method: get, timeout_ms: 60000 }}
+"#
+        )
+    };
+    let state = crate::app::build_from_config(
+        AppConfig::load_from_yaml_str(&config(10)).expect("the config loads"),
+        Vec::new(),
+    )
+    .await
+    .expect("the gateway boots");
+    let replaced =
+        crate::backends::plugin_set::PluginSet::new(&state.runtime.load().plugin_registry_arc());
+    let app = router(state.clone(), "/health", "/mcp");
+
+    let call = tokio::spawn(app.oneshot(mcp_post(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "slow", "arguments": {} }
+    }))));
+    tokio::time::timeout(LIMIT, called)
+        .await
+        .expect("the call reaches the backend")
+        .expect("the backend runs");
+    crate::app::reload_config_from_yaml(&state, &config(11))
+        .await
+        .expect("the reload");
+    assert_eq!(state.runtime.load().list_page_size(), 11);
+    assert!(
+        replaced.get().is_some(),
+        "the call lost the plugins it runs in"
+    );
+    answer.send(()).expect("the backend waits");
+
+    let response = tokio::time::timeout(LIMIT, call)
+        .await
+        .expect("the call ends")
+        .expect("the call does not panic")
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let message = response_json(response).await;
+    assert_ne!(message["result"]["isError"], true, "{message}");
+    assert!(message.to_string().contains("yes"), "{message}");
+    server.join().expect("server joined");
+    let freed = async {
+        while replaced.get().is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(LIMIT, freed)
+        .await
+        .expect("the old plugins are still held");
+}
+
 #[tokio::test]
 async fn mcp_prompts_list_returns_registry_descriptors() {
     let app = router(build_test_state(), "/health", "/mcp");
@@ -7748,7 +7831,7 @@ async fn gateway_minted_credential_skips_the_identity_plugin_chain() {
         Arc::new(crate::runtime::delivery_bus::BusBackedDeliveryBus::new_in_memory()),
         Arc::new(crate::runtime::subscription_store::KvBackedSubscriptionStore::new_in_memory(100)),
         None,
-        registry,
+        &mut registry,
         Arc::new(
             mcpg_plugin_host::credential_cache_clustered::CredentialCacheKind::Local(Arc::new(
                 mcpg_plugin_host::credential_cache::CredentialCache::default(),
@@ -9716,6 +9799,31 @@ async fn an_anonymous_listen_keeps_a_row_only_while_its_stream_is_open() {
     );
 }
 
+/// An open listen stream follows a reload to the new runtime, so it does not
+/// keep the plugins of the old one running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_listen_stream_does_not_use_its_first_runtime() {
+    let state = build_test_state();
+    let runtime = state.runtime.load_full();
+    let listen = router(state.clone(), "/health", "/mcp")
+        .oneshot(mcp_post(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "subscriptions/listen",
+            "params": { "subscriptions": [{ "type": "tools/listChanged" }] }
+        })))
+        .await
+        .unwrap();
+    assert_eq!(listen.status(), StatusCode::OK);
+
+    state.runtime.store(build_test_state().runtime.load_full());
+    assert!(
+        eventually(async || !runtime.in_use()).await,
+        "the stream keeps the replaced runtime in use"
+    );
+    drop(listen);
+}
+
 /// The request timeout's answer on the MCP endpoint names the protocol
 /// revision, as every other answer of the endpoint does; another path's
 /// answer names none.
@@ -11578,6 +11686,27 @@ async fn task_capable_tool_with_extension_materializes_and_is_pollable() {
     assert_eq!(done["result"]["status"], "completed");
     // Terminal result carries the wrapped tool-call result.
     assert!(done["result"]["result"]["content"].is_array(), "got {done}");
+}
+
+/// A reload shuts the plugins of the old runtime down once nothing uses it,
+/// and a task goes on after its call has its answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_uses_its_runtime_until_it_ends() {
+    let mut slow = slow_mock_binding(400);
+    slow.task_support = Some("required".to_owned());
+    let state = build_task_materialization_app_state(vec![slow], |_| {});
+    let runtime = state.runtime.load_full();
+    let app = router(state.clone(), "/health", "/mcp");
+
+    let body = tasks_tools_call(&app, 703, "slow.mock", true).await;
+    assert_eq!(body["result"]["resultType"], "task", "got {body}");
+    state.runtime.store(build_test_state().runtime.load_full());
+    assert!(runtime.in_use(), "the task does not hold its plugins");
+
+    assert!(
+        eventually(async || !runtime.in_use()).await,
+        "the runtime stays in use after its task"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -214,7 +214,7 @@ impl GatewayRuntime {
             delivery_bus,
             Arc::new(subscription_store::KvBackedSubscriptionStore::new_in_memory(100)),
             None,
-            mcpg_plugin_host::PluginRegistry::new(),
+            &mut mcpg_plugin_host::PluginRegistry::new(),
             std::sync::Arc::new(
                 mcpg_plugin_host::credential_cache_clustered::CredentialCacheKind::Local(
                     std::sync::Arc::new(
@@ -226,6 +226,8 @@ impl GatewayRuntime {
         )
     }
 
+    /// Takes the plugins out of `plugin_registry` once nothing can fail any
+    /// more. On an error they stay there, for the caller to shut down.
     pub fn try_new_with_runtime_controls_and_cache(
         service_name: impl Into<String>,
         service_version: impl Into<String>,
@@ -249,7 +251,7 @@ impl GatewayRuntime {
         delivery_bus: Arc<dyn delivery_bus::DeliveryBus>,
         subscription_store: Arc<dyn subscription_store::SubscriptionStore>,
         policy_cache_config: Option<&crate::config::PolicyCacheConfig>,
-        plugin_registry: mcpg_plugin_host::PluginRegistry,
+        plugin_registry: &mut mcpg_plugin_host::PluginRegistry,
         credential_cache: std::sync::Arc<
             mcpg_plugin_host::credential_cache_clustered::CredentialCacheKind,
         >,
@@ -278,7 +280,6 @@ impl GatewayRuntime {
         // bindings need it and nothing else registered it.
         #[cfg(test)]
         let plugin_registry = {
-            let mut plugin_registry = plugin_registry;
             let http_already_registered = plugin_registry.backend("http").is_some();
             let http_bindings: Vec<&crate::config::BackendConfig> = binding_configs
                 .iter()
@@ -287,7 +288,7 @@ impl GatewayRuntime {
             if !http_bindings.is_empty() && !http_already_registered {
                 let http_plugin =
                     std::sync::Arc::new(mcpg_plugin_backend_http::HttpBackendPlugin::new());
-                mcpg_plugin_host::FirstPartyRegistrar::new(&mut plugin_registry).register(
+                mcpg_plugin_host::FirstPartyRegistrar::new(plugin_registry).register(
                     mcpg_plugin_backend_http::BINDING_DESCRIPTOR_YAML,
                     &[mcpg_plugin_protocol::capability::Capability::NetworkOutbound],
                     (),
@@ -331,7 +332,7 @@ impl GatewayRuntime {
             if !command_bindings.is_empty() && !command_already {
                 let command_plugin =
                     std::sync::Arc::new(mcpg_plugin_backend_command::CommandBackendPlugin::new());
-                mcpg_plugin_host::FirstPartyRegistrar::new(&mut plugin_registry).register(
+                mcpg_plugin_host::FirstPartyRegistrar::new(plugin_registry).register(
                     mcpg_plugin_backend_command::BINDING_DESCRIPTOR_YAML,
                     &[],
                     (),
@@ -374,7 +375,7 @@ impl GatewayRuntime {
             if !mock_bindings.is_empty() && !mock_already {
                 let mock_plugin =
                     std::sync::Arc::new(mcpg_plugin_backend_mock::MockBackendPlugin::new());
-                mcpg_plugin_host::FirstPartyRegistrar::new(&mut plugin_registry).register(
+                mcpg_plugin_host::FirstPartyRegistrar::new(plugin_registry).register(
                     mcpg_plugin_backend_mock::BINDING_DESCRIPTOR_YAML,
                     &[],
                     (),
@@ -421,7 +422,7 @@ impl GatewayRuntime {
             if has_soap && !soap_already {
                 let soap_plugin =
                     std::sync::Arc::new(mcpg_plugin_backend_soap::SoapBackendPlugin::new());
-                mcpg_plugin_host::FirstPartyRegistrar::new(&mut plugin_registry).register(
+                mcpg_plugin_host::FirstPartyRegistrar::new(plugin_registry).register(
                     mcpg_plugin_backend_soap::BINDING_DESCRIPTOR_YAML,
                     &[],
                     (),
@@ -518,7 +519,7 @@ impl GatewayRuntime {
             if has_ldap && !ldap_already {
                 let ldap_plugin =
                     std::sync::Arc::new(mcpg_plugin_backend_ldap::LdapBackendPlugin::new());
-                mcpg_plugin_host::FirstPartyRegistrar::new(&mut plugin_registry).register(
+                mcpg_plugin_host::FirstPartyRegistrar::new(plugin_registry).register(
                     mcpg_plugin_backend_ldap::BINDING_DESCRIPTOR_YAML,
                     &[],
                     (),
@@ -615,7 +616,7 @@ impl GatewayRuntime {
             if has_mssql && !mssql_already {
                 let mssql_plugin =
                     std::sync::Arc::new(mcpg_plugin_backend_mssql::MssqlBackendPlugin::new());
-                mcpg_plugin_host::FirstPartyRegistrar::new(&mut plugin_registry).register(
+                mcpg_plugin_host::FirstPartyRegistrar::new(plugin_registry).register(
                     mcpg_plugin_backend_mssql::BINDING_DESCRIPTOR_YAML,
                     &[],
                     (),
@@ -711,7 +712,7 @@ impl GatewayRuntime {
             if has_amqp && !amqp_already {
                 let amqp_plugin =
                     std::sync::Arc::new(mcpg_plugin_backend_amqp::AmqpBackendPlugin::new());
-                mcpg_plugin_host::FirstPartyRegistrar::new(&mut plugin_registry).register(
+                mcpg_plugin_host::FirstPartyRegistrar::new(plugin_registry).register(
                     mcpg_plugin_backend_amqp::BINDING_DESCRIPTOR_YAML,
                     &[],
                     (),
@@ -807,7 +808,7 @@ impl GatewayRuntime {
             if has_email && !email_already {
                 let email_plugin =
                     std::sync::Arc::new(mcpg_plugin_backend_email::EmailBackendPlugin::new());
-                mcpg_plugin_host::FirstPartyRegistrar::new(&mut plugin_registry).register(
+                mcpg_plugin_host::FirstPartyRegistrar::new(plugin_registry).register(
                     mcpg_plugin_backend_email::BINDING_DESCRIPTOR_YAML,
                     &[],
                     (),
@@ -903,7 +904,7 @@ impl GatewayRuntime {
             if has_sftp && !sftp_already {
                 let sftp_plugin =
                     std::sync::Arc::new(mcpg_plugin_backend_sftp::SftpBackendPlugin::new());
-                mcpg_plugin_host::FirstPartyRegistrar::new(&mut plugin_registry).register(
+                mcpg_plugin_host::FirstPartyRegistrar::new(plugin_registry).register(
                     mcpg_plugin_backend_sftp::BINDING_DESCRIPTOR_YAML,
                     &[],
                     (),
@@ -985,13 +986,13 @@ impl GatewayRuntime {
             }
             plugin_registry
         };
-        let plugin_registry = Arc::new(plugin_registry);
         let pre_dispatch_policy = Arc::new(match policy_cache_config {
             Some(cache_config) => {
                 PreDispatchPolicyGate::try_new_with_cache(tool_access_policy_config, cache_config)?
             }
             None => PreDispatchPolicyGate::try_new(tool_access_policy_config)?,
         });
+        let plugin_registry = Arc::new(std::mem::take(plugin_registry));
 
         // Materialise scalar params into locals so both the struct
         // literal below and the watch-fetcher snapshot can reference
@@ -1124,6 +1125,7 @@ impl GatewayRuntime {
             ),
             pre_dispatch_policy,
             plugin_registry: Arc::clone(&plugin_registry),
+            plugin_use: Arc::default(),
             policy_chain,
             #[cfg(feature = "governance-quotas")]
             quota_gate: None,

@@ -143,6 +143,7 @@ pub(crate) fn load_packaged_plugin(
                 &verify_opts,
                 ffi_limits,
             )?;
+            keep_library_loaded(&artifact_path, &loaded);
             info!(
                 plugin_id = %plugin_id,
                 path = %artifact_path.display(),

@@ -55,6 +55,7 @@ use mcpg_plugin_protocol::{
 };
 use serde_json::Value;
 
+use crate::backends::plugin_set::PluginSet;
 use crate::config::BackendConfig;
 use crate::runtime::content_store_registry::ContentStoreRegistry;
 
@@ -66,6 +67,16 @@ use crate::runtime::content_store_registry::ContentStoreRegistry;
 /// `cache_*` host-FFI slots.
 fn namespaced_cache_key(ctx: &BackendInvocationContext, key: &str) -> String {
     format!("{}\u{0}{}", ctx.initiating_backend, key)
+}
+
+/// The error of a call that a plugin makes after its set is freed.
+fn replaced_plugin_set(tool_name: &str) -> BackendHostError {
+    BackendHostError::Backend {
+        tool_name: tool_name.to_owned(),
+        cause: BackendError::Transport {
+            message: "a config reload replaced the plugins of this call".to_owned(),
+        },
+    }
 }
 
 /// Backend kinds that are never eligible as LLM child tools: process
@@ -175,7 +186,7 @@ impl Drop for SecretRotationGuard {
 /// `BackendHost` implementation backed by the gateway's plugin
 /// registry.
 pub struct GatewayBackendHost {
-    plugin_registry: Arc<PluginRegistry>,
+    plugin_registry: PluginSet,
     /// Tool name → child route. Built at construction; immutable
     /// thereafter. Operators who need hot reload of this map go
     /// through a fresh runtime / fresh host.
@@ -265,7 +276,7 @@ impl GatewayBackendHost {
     /// The registry's per-binding routing chooses which named storage
     /// each `store_content` / `fetch_content` call hits.
     pub fn new(
-        plugin_registry: Arc<PluginRegistry>,
+        plugin_registry: &Arc<PluginRegistry>,
         tool_bindings: &[BackendConfig],
         max_depth: u32,
         content_stores: Option<Arc<ContentStoreRegistry>>,
@@ -298,7 +309,7 @@ impl GatewayBackendHost {
             );
         }
         Self {
-            plugin_registry,
+            plugin_registry: PluginSet::new(plugin_registry),
             routes,
             max_depth,
             content_stores,
@@ -386,9 +397,11 @@ impl GatewayBackendHost {
                 tool_name: tool_name.to_owned(),
             }
         };
+        let Some(registry) = self.plugin_registry.get() else {
+            return Some(deny("policy_chain"));
+        };
         // 1. External policy_engine chain (OPA / Cedar / Casbin).
-        if let mcpg_plugin_host::PolicyChainOutcome::Deny { .. } = self
-            .plugin_registry
+        if let mcpg_plugin_host::PolicyChainOutcome::Deny { .. } = registry
             .evaluate_policy_chain(
                 &self.child_invoke_policy_chain,
                 "tool.call.pre",
@@ -422,8 +435,7 @@ impl GatewayBackendHost {
             return Some(deny("policy"));
         }
         // 3. Tool-gate plugin chain (payment / rate-limit / step-up / DLP).
-        match self
-            .plugin_registry
+        match registry
             .evaluate_tool_gates_pre(
                 &plugin_ctx,
                 args,
@@ -520,8 +532,11 @@ impl BackendHost for GatewayBackendHost {
             return Err(denied);
         }
 
-        let plugin = self
+        let registry = self
             .plugin_registry
+            .get()
+            .ok_or_else(|| replaced_plugin_set(tool_name))?;
+        let plugin = registry
             .backend(&route.kind)
             .ok_or_else(|| BackendHostError::Backend {
                 tool_name: tool_name.to_owned(),
@@ -798,10 +813,14 @@ impl BackendHost for GatewayBackendHost {
                 },
             });
         };
+        let registry = self
+            .plugin_registry
+            .get()
+            .ok_or_else(|| replaced_plugin_set(&ctx.initiating_backend))?;
         let count = match mcpg_plugin_host::credential_resolver::resolve_credential_refs(
             value,
             identity,
-            &self.plugin_registry,
+            &registry,
             cache_kind.local(),
         )
         .await
@@ -819,7 +838,7 @@ impl BackendHost for GatewayBackendHost {
                     fields.kind,
                     &fields.detail,
                 );
-                let _ = self.plugin_registry.emit_audit_event(&event).await;
+                let _ = registry.emit_audit_event(&event).await;
                 tracing::warn!(
                     target: "mcpg::credentials",
                     request_id = %ctx.parent_request_id,
@@ -988,6 +1007,44 @@ mod tests {
         Arc::new(r)
     }
 
+    /// The plugins keep their host services, so a strong reference here would
+    /// keep the plugins of a replaced config for ever.
+    #[tokio::test]
+    async fn the_host_services_do_not_own_the_plugin_set() {
+        let registry = registry_with(StubPlugin::new("sql"));
+        let bindings = vec![tool_binding("orders", "sql", serde_json::json!({}))];
+        let host = Arc::new(GatewayBackendHost::new(
+            &registry,
+            &bindings,
+            8,
+            None,
+            None,
+            HashMap::new(),
+            None,
+        ));
+        let services =
+            crate::app::host_services_impl::GatewayHostServices::new(&registry, host.clone());
+        let ctx = BackendInvocationContext::root("r", None, "incident.triage");
+        host.invoke_tool(&ctx, "orders", &serde_json::json!({}))
+            .await
+            .expect("the runtime owns the plugin set");
+        assert_eq!(Arc::strong_count(&registry), 1);
+
+        drop(registry);
+
+        let err = host
+            .invoke_tool(&ctx, "orders", &serde_json::json!({}))
+            .await
+            .expect_err("the plugins are freed");
+        assert!(matches!(err, BackendHostError::Backend { .. }), "{err:?}");
+        let services: &dyn mcpg_plugin_host::host_services::HostServices = &services;
+        let err = services
+            .resolve_secret("sql", "env://KEY")
+            .await
+            .expect_err("the plugins are freed");
+        assert_eq!(err.kind_label(), "backend", "{err:?}");
+    }
+
     #[tokio::test]
     async fn invoke_tool_routes_to_correct_kind_and_profile() {
         let plugin = StubPlugin::new("sql");
@@ -995,7 +1052,7 @@ mod tests {
 
         let bindings = vec![tool_binding("orders", "sql", serde_json::json!({}))];
         let host = GatewayBackendHost::new(
-            registry,
+            &registry,
             &bindings,
             8,
             None,
@@ -1024,7 +1081,7 @@ mod tests {
         let registry = registry_with(plugin);
         let bindings = vec![];
         let host = GatewayBackendHost::new(
-            registry,
+            &registry,
             &bindings,
             8,
             None,
@@ -1047,7 +1104,7 @@ mod tests {
         let registry = registry_with(plugin);
         let bindings = vec![tool_binding("x", "sql", serde_json::json!({}))];
         let host = GatewayBackendHost::new(
-            registry,
+            &registry,
             &bindings,
             3,
             None,
@@ -1087,7 +1144,7 @@ mod tests {
             }),
         )];
         let host = GatewayBackendHost::new(
-            registry,
+            &registry,
             &bindings,
             8,
             None,
@@ -1114,7 +1171,7 @@ mod tests {
             tool_binding("sql.binding", "sql", serde_json::json!({})),
         ];
         let host = GatewayBackendHost::new(
-            registry,
+            &registry,
             &bindings,
             8,
             None,
@@ -1207,7 +1264,7 @@ mod tests {
         ));
 
         let host = GatewayBackendHost::new(
-            registry,
+            &registry,
             &bindings,
             8,
             None,
@@ -1239,7 +1296,7 @@ mod tests {
     #[tokio::test]
     async fn host_object_safety_matches_late_bound() {
         let _: Arc<dyn BackendHost> = Arc::new(GatewayBackendHost {
-            plugin_registry: registry_with(StubPlugin::new("sql")),
+            plugin_registry: PluginSet::new(&registry_with(StubPlugin::new("sql"))),
             routes: HashMap::new(),
             max_depth: 8,
             content_stores: None,
@@ -1362,8 +1419,9 @@ mod tests {
         // Default (enforce off): a deny-all tool_gate is present but the
         // child path does not consult it — dispatch proceeds.
         let bindings = vec![tool_binding("orders", "sql", serde_json::json!({}))];
+        let registry = registry_with_backend_and_deny_gate();
         let host = GatewayBackendHost::new(
-            registry_with_backend_and_deny_gate(),
+            &registry,
             &bindings,
             8,
             None,
@@ -1383,8 +1441,9 @@ mod tests {
     async fn child_invoke_denied_by_tool_gate_when_enabled() {
         // enforce on: the same deny-all tool_gate now refuses the child.
         let bindings = vec![tool_binding("orders", "sql", serde_json::json!({}))];
+        let registry = registry_with_backend_and_deny_gate();
         let mut host = GatewayBackendHost::new(
-            registry_with_backend_and_deny_gate(),
+            &registry,
             &bindings,
             8,
             None,
@@ -1423,8 +1482,9 @@ mod tests {
         // enforce on, no tool_gate: the built-in trust-floor gate denies
         // an anonymous child caller against a Verified-floor tool.
         let bindings = vec![tool_binding("orders", "sql", serde_json::json!({}))];
+        let registry = registry_with_backend_no_gate();
         let mut host = GatewayBackendHost::new(
-            registry_with_backend_no_gate(),
+            &registry,
             &bindings,
             8,
             None,
@@ -1449,8 +1509,9 @@ mod tests {
         // enforce on, no tool_gate, allow-all built-in policy: the child
         // clears the built-in layer and reaches the backend.
         let bindings = vec![tool_binding("orders", "sql", serde_json::json!({}))];
+        let registry = registry_with_backend_no_gate();
         let mut host = GatewayBackendHost::new(
-            registry_with_backend_no_gate(),
+            &registry,
             &bindings,
             8,
             None,
@@ -1472,8 +1533,9 @@ mod tests {
         // enforce on but the built-in policy handle was never wired: the
         // gate must deny rather than silently skip the built-in layer.
         let bindings = vec![tool_binding("orders", "sql", serde_json::json!({}))];
+        let registry = registry_with_backend_no_gate();
         let mut host = GatewayBackendHost::new(
-            registry_with_backend_no_gate(),
+            &registry,
             &bindings,
             8,
             None,
@@ -1513,7 +1575,7 @@ mod tests {
         let registry = registry_with(plugin);
         let store = mcpg_backend_llm_shared::InProcessContentStore::new(1024);
         let host = GatewayBackendHost::new(
-            registry,
+            &registry,
             &[],
             8,
             Some(default_content_registry(store)),
@@ -1548,7 +1610,7 @@ mod tests {
         let registry = registry_with(plugin);
         let store = mcpg_backend_llm_shared::InProcessContentStore::new(1024);
         let host = GatewayBackendHost::new(
-            registry,
+            &registry,
             &[],
             8,
             Some(default_content_registry(store)),
@@ -1581,7 +1643,7 @@ mod tests {
         let plugin = StubPlugin::new("sql");
         let registry = registry_with(plugin);
         let host = GatewayBackendHost::new(
-            registry,
+            &registry,
             &[],
             8,
             None,
@@ -1613,7 +1675,7 @@ mod tests {
         let registry = registry_with(plugin);
         let store = mcpg_backend_llm_shared::InProcessContentStore::new(1024);
         let host = GatewayBackendHost::new(
-            registry,
+            &registry,
             &[],
             8,
             Some(default_content_registry(store)),
@@ -1652,7 +1714,7 @@ mod tests {
             )
             .await;
         let host =
-            GatewayBackendHost::new(registry, &[], 8, None, Some(default), HashMap::new(), None);
+            GatewayBackendHost::new(&registry, &[], 8, None, Some(default), HashMap::new(), None);
         let got = host.cache_get(&ctx, "k1").await.unwrap();
         assert_eq!(got.as_deref(), Some(b"shared".as_slice()));
     }
@@ -1673,7 +1735,7 @@ mod tests {
             .await;
         let mut overrides: HashMap<String, Option<Arc<dyn ResponseCache>>> = HashMap::new();
         overrides.insert("tool-x".into(), None);
-        let host = GatewayBackendHost::new(registry, &[], 8, None, Some(default), overrides, None);
+        let host = GatewayBackendHost::new(&registry, &[], 8, None, Some(default), overrides, None);
         let ctx = BackendInvocationContext::root("r", None, "tool-x");
         assert!(host.cache_get(&ctx, "k1").await.unwrap().is_none());
     }
@@ -1706,7 +1768,7 @@ mod tests {
             .await;
         let mut overrides: HashMap<String, Option<Arc<dyn ResponseCache>>> = HashMap::new();
         overrides.insert("tool-x".into(), Some(override_cache));
-        let host = GatewayBackendHost::new(registry, &[], 8, None, Some(default), overrides, None);
+        let host = GatewayBackendHost::new(&registry, &[], 8, None, Some(default), overrides, None);
 
         let got_bound = host.cache_get(&bound_ctx, "k1").await.unwrap();
         assert_eq!(got_bound.as_deref(), Some(b"override-body".as_slice()));
@@ -1725,7 +1787,7 @@ mod tests {
         let default_clone = default.clone();
         let mut overrides: HashMap<String, Option<Arc<dyn ResponseCache>>> = HashMap::new();
         overrides.insert("tool-x".into(), Some(override_cache));
-        let host = GatewayBackendHost::new(registry, &[], 8, None, Some(default), overrides, None);
+        let host = GatewayBackendHost::new(&registry, &[], 8, None, Some(default), overrides, None);
         let ctx = BackendInvocationContext::root("r", None, "tool-x");
         host.cache_put(
             &ctx,

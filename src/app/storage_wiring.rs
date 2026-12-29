@@ -109,8 +109,9 @@ pub(crate) async fn build_storages_registry(
         info!(kind = %kind, "registered cdylib content_store factory");
         plugins.insert(kind, plugin);
     }
-    let mut stores: HashMap<String, std::sync::Arc<dyn mcpg_backend_llm_shared::ContentStore>> =
-        HashMap::new();
+    // Every check that needs no store comes before the first store is built.
+    let mut ids = std::collections::HashSet::new();
+    let mut providers = Vec::with_capacity(entries.len());
     for entry in &entries {
         let plugin = plugins.get(entry.kind.as_str()).ok_or_else(|| {
             anyhow::anyhow!(
@@ -120,27 +121,13 @@ pub(crate) async fn build_storages_registry(
                 plugins.keys().cloned().collect::<Vec<_>>().join(", "),
             )
         })?;
-        let store = plugin
-            .build_profile(&entry.id, &entry.config)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "build storage provider '{}' (kind {}): {e}",
-                    entry.id,
-                    entry.kind
-                )
-            })?;
-        info!(
-            id = %entry.id,
-            kind = %entry.kind,
-            "content store provider registered"
-        );
-        if stores.insert(entry.id.clone(), store).is_some() {
+        if !ids.insert(entry.id.as_str()) {
             anyhow::bail!(
                 "duplicate storage provider id '{}' in `storage.providers: [...]`",
                 entry.id
             );
         }
+        providers.push((entry, plugin));
     }
 
     // Resolve the operator-configured default-id; validate it points
@@ -152,7 +139,7 @@ pub(crate) async fn build_storages_registry(
         .default
         .clone()
         .unwrap_or_else(|| DEFAULT_STORAGE_ID.to_owned());
-    if !stores.contains_key(&default_id) {
+    if !ids.contains(default_id.as_str()) {
         anyhow::bail!(
             "`storage.default: {}` does not match any provider id in `storage.providers: [...]`",
             default_id
@@ -167,7 +154,7 @@ pub(crate) async fn build_storages_registry(
     let mut binding_routes: HashMap<String, String> = HashMap::new();
     for (_, binding) in config.all_bindings() {
         if let Some(storage_id) = &binding.content_storage {
-            if !stores.contains_key(storage_id) {
+            if !ids.contains(storage_id.as_str()) {
                 anyhow::bail!(
                     "binding '{}' routes to storage provider '{}' which is not declared in `storage.providers: [...]`",
                     binding.name,
@@ -175,6 +162,31 @@ pub(crate) async fn build_storages_registry(
                 );
             }
             binding_routes.insert(binding.name.clone(), storage_id.clone());
+        }
+    }
+
+    let mut stores: HashMap<String, std::sync::Arc<dyn mcpg_backend_llm_shared::ContentStore>> =
+        HashMap::new();
+    for (entry, plugin) in providers {
+        match plugin.build_profile(&entry.id, &entry.config).await {
+            Ok(store) => {
+                info!(
+                    id = %entry.id,
+                    kind = %entry.kind,
+                    "content store provider registered"
+                );
+                stores.insert(entry.id.clone(), store);
+            }
+            Err(e) => {
+                ContentStoreRegistry::new(stores, HashMap::new(), default_id)
+                    .shutdown(std::time::Duration::from_secs(5))
+                    .await;
+                anyhow::bail!(
+                    "build storage provider '{}' (kind {}): {e}",
+                    entry.id,
+                    entry.kind
+                );
+            }
         }
     }
 
@@ -187,17 +199,21 @@ pub(crate) async fn build_storages_registry(
     // Periodic TTL sweep — one task per registered backend. Each
     // store decides what `sweep_expired()` means; in-process is a
     // no-op (lazy-expire), filesystem walks the meta tree, S3 lists
-    // the blobs prefix.
+    // the blobs prefix. The task does not own the store: a reload replaces
+    // the registry, and the task ends with the store.
     let sweep_interval = std::time::Duration::from_secs(60);
     for (name, store) in registry.iter() {
         let name = name.clone();
-        let store = store.clone();
+        let store = std::sync::Arc::downgrade(store);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(sweep_interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tick.tick().await;
             loop {
                 tick.tick().await;
+                let Some(store) = store.upgrade() else {
+                    break;
+                };
                 let removed = store.sweep_expired().await;
                 if removed > 0 {
                     tracing::debug!(storage = %name, removed, "content_store: swept expired");
@@ -339,4 +355,172 @@ pub(crate) async fn build_credential_cache(
         Some(c) => CredentialCacheKind::Clustered(c),
         None => CredentialCacheKind::Local(local),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use mcpg_plugin_protocol::content_store::{
+        ContentStore, ContentStoreError, ContentStorePlugin, ContentStoreStats, ContentToStore,
+        ResourceContent, ResourceHandle,
+    };
+    use mcpg_plugin_protocol::{PluginClass, PluginManifest, PluginTier, async_trait};
+
+    use super::*;
+
+    /// What happened to the stores of a [`Traced`] plugin, in order.
+    type Trace = Arc<Mutex<Vec<String>>>;
+
+    #[derive(Debug)]
+    struct Traced {
+        manifest: PluginManifest,
+        trace: Trace,
+    }
+
+    #[derive(Debug)]
+    struct TracedStore {
+        id: String,
+        trace: Trace,
+    }
+
+    #[async_trait]
+    impl ContentStorePlugin for Traced {
+        fn manifest(&self) -> &PluginManifest {
+            &self.manifest
+        }
+
+        fn kind(&self) -> &str {
+            "traced"
+        }
+
+        async fn build_profile(
+            &self,
+            id: &str,
+            spec: &serde_json::Value,
+        ) -> Result<Arc<dyn ContentStore>, ContentStoreError> {
+            if spec["fails"] == true {
+                return Err(ContentStoreError::Storage {
+                    message: "no disk".to_owned(),
+                });
+            }
+            self.trace.lock().unwrap().push(format!("built {id}"));
+            Ok(Arc::new(TracedStore {
+                id: id.to_owned(),
+                trace: Arc::clone(&self.trace),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl ContentStore for TracedStore {
+        async fn put(&self, _: ContentToStore) -> Result<ResourceHandle, ContentStoreError> {
+            Err(ContentStoreError::NotFound)
+        }
+
+        async fn get(&self, _: &str) -> Result<Option<ResourceContent>, ContentStoreError> {
+            Ok(None)
+        }
+
+        async fn delete(&self, _: &str) -> Result<(), ContentStoreError> {
+            Ok(())
+        }
+
+        async fn signed_url(
+            &self,
+            _: &str,
+            _: Duration,
+        ) -> Result<Option<String>, ContentStoreError> {
+            Ok(None)
+        }
+
+        fn stats(&self) -> ContentStoreStats {
+            ContentStoreStats::default()
+        }
+
+        async fn shutdown(&self) {
+            self.trace
+                .lock()
+                .unwrap()
+                .push(format!("stopped {}", self.id));
+        }
+    }
+
+    /// The error of a config with these `storage` settings, and what happened
+    /// to its stores.
+    async fn refused(storage: &str) -> (String, Vec<String>) {
+        let trace = Trace::default();
+        let mut plugins = mcpg_plugin_host::PluginRegistry::new();
+        plugins
+            .register_content_store(
+                Arc::new(Traced {
+                    manifest: PluginManifest {
+                        id: "test.traced-store".to_owned(),
+                        version: "0.1.0".to_owned(),
+                        name: "test.traced-store".to_owned(),
+                        plugin_class: PluginClass::ContentStore,
+                        protocol_version: "1.0".to_owned(),
+                        license: None,
+                        required_capabilities: Vec::new(),
+                        tags: Vec::new(),
+                        provides: Vec::new(),
+                        provides_schemes: Vec::new(),
+                        module_path_prefix: String::new(),
+                        backend_profile: None,
+                    },
+                    trace: Arc::clone(&trace),
+                }),
+                PluginTier::Native,
+            )
+            .expect("register the plugin");
+        let config = crate::config::AppConfig {
+            storage: serde_json::from_str(storage).expect("storage settings"),
+            ..Default::default()
+        };
+        let error = build_storages_registry(&config, &plugins)
+            .await
+            .expect_err("the settings are wrong");
+        let trace = trace.lock().unwrap().clone();
+        (error.to_string(), trace)
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_fails_stops_the_stores_before_it() {
+        let (error, trace) = refused(
+            r#"{ "default": "a", "providers": [
+                { "id": "a", "kind": "traced" },
+                { "id": "b", "kind": "traced", "config": { "fails": true } }
+            ] }"#,
+        )
+        .await;
+        assert!(error.contains("no disk"), "{error}");
+        assert_eq!(trace, ["built a", "stopped a"]);
+    }
+
+    #[tokio::test]
+    async fn wrong_settings_are_refused_before_a_store_is_built() {
+        for (storage, expected) in [
+            (
+                r#"{ "default": "a", "providers": [
+                    { "id": "a", "kind": "traced" }, { "id": "b", "kind": "absent" }
+                ] }"#,
+                "unknown kind 'absent'",
+            ),
+            (
+                r#"{ "default": "a", "providers": [
+                    { "id": "a", "kind": "traced" }, { "id": "a", "kind": "traced" }
+                ] }"#,
+                "duplicate storage provider id 'a'",
+            ),
+            (
+                r#"{ "default": "z", "providers": [{ "id": "a", "kind": "traced" }] }"#,
+                "does not match any provider id",
+            ),
+        ] {
+            let (error, trace) = refused(storage).await;
+            assert!(error.contains(expected), "{error}");
+            assert!(trace.is_empty(), "{expected}: {trace:?}");
+        }
+    }
 }

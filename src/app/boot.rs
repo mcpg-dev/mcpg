@@ -108,7 +108,7 @@ async fn build_with(
     // (which DOES consume the registry) still runs between the
     // registry build and the runtime constructor.
     let PluginBundle {
-        registry: plugin_registry,
+        registry: mut plugin_registry,
         backend_late_host,
         host_services_late,
         config_overlay: config_overlay_outcome,
@@ -419,7 +419,7 @@ async fn build_with(
         } else {
             None
         },
-        plugin_registry,
+        &mut plugin_registry,
         credential_cache,
         policy_chain.clone(),
     )?;
@@ -530,7 +530,7 @@ async fn build_with(
     {
         let plugin_registry_arc = runtime.plugin_registry_arc();
         let mut host = crate::backends::host::GatewayBackendHost::new(
-            plugin_registry_arc,
+            &plugin_registry_arc,
             &config.mcp.capabilities.tools,
             // Gateway-wide depth cap; the LLM binding's own
             // `tools.max_iterations` further bounds the per-call horizon.
@@ -600,14 +600,11 @@ async fn build_with(
         // backend host-FFI slots (resolve_credentials / cache_get /
         // subscribe_*) reach the same services the static backends use.
         let gateway_host_services = std::sync::Arc::new(
-            crate::app::host_services_impl::GatewayHostServices::new(
-                runtime.plugin_registry_arc(),
-                host,
-            )
-            .with_binding_owners(crate::app::host_services_impl::binding_owners(
-                &config,
-                &runtime.plugin_registry_arc(),
-            )),
+            crate::app::host_services_impl::GatewayHostServices::new(&plugin_registry_arc, host)
+                .with_binding_owners(crate::app::host_services_impl::binding_owners(
+                    &config,
+                    &plugin_registry_arc,
+                )),
         );
         host_services_late.set(gateway_host_services);
     }

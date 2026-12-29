@@ -624,6 +624,8 @@ pub struct GatewayRuntime {
     dynamic_list_bindings: Vec<(String, String)>,
     pre_dispatch_policy: Arc<PreDispatchPolicyGate>,
     plugin_registry: Arc<mcpg_plugin_host::PluginRegistry>,
+    /// Cloned by a task that uses the plugins without holding the runtime.
+    plugin_use: Arc<()>,
     /// Operator-declared `policy_engine` chain in
     /// [`crate::config::governance.policy.engine`] order. Walked
     /// at every runtime decision point via

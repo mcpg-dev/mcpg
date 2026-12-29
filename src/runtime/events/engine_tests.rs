@@ -554,6 +554,19 @@ async fn a_reload_whose_events_do_not_compile_keeps_the_previous_config() {
     let dir = tempfile::tempdir().unwrap();
     let state = boot(&yaml(dir.path(), "", TYPES)).await;
     let core = core_of(&state);
+    let probe = &state.reloads().probe;
+    probe
+        .watching
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    *state.secret_watcher.lock().await = Some(
+        mcpg_plugin_host::secret_watcher::SecretWatcherSet::spawn(
+            state.runtime.load().plugin_registry_arc(),
+            Default::default(),
+            Arc::new(|_: &str, _: u64| 0),
+            mcpg_plugin_host::secret_watcher::DEFAULT_DEBOUNCE,
+        )
+        .await,
+    );
     let broken = format!(
         "{TYPES}\n      - name: transformed\n        transform: {{ plugin: dev.mcpg.transform.absent, expression: x }}\n        source: {{ inbound: {{ source_id: t, allow_unsigned: true }} }}"
     );
@@ -563,6 +576,11 @@ async fn a_reload_whose_events_do_not_compile_keeps_the_previous_config() {
     assert!(format!("{error:#}").contains("not a loaded transform plugin"));
     assert!(core.catalog().get("transformed").is_none());
     assert_eq!(core.catalog().len(), 3);
+    assert!(probe.sinks()[0].is_shut_down());
+    assert!(
+        state.secret_watcher.lock().await.is_some(),
+        "the serving plugins lost their secret watchers"
+    );
 }
 
 #[tokio::test]

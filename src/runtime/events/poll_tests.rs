@@ -121,6 +121,24 @@ fn numbers(result: &PollEventsResult) -> Vec<u64> {
         .collect()
 }
 
+/// A poll under [`POLL`] that the floor does not answer. The floor is one
+/// millisecond on a clock of whole milliseconds, so the poll waits for the
+/// next one; `next_poll_ms` tells a poll that came too soon from one that
+/// found nothing.
+async fn spaced_poll(
+    core: &Arc<EventsCore>,
+    caller: &RequestContext,
+    params: PollEventsParams,
+) -> PollEventsResult {
+    let asked = now_ms();
+    while now_ms() <= asked {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let result = core.poll_events(caller, params).await.unwrap();
+    assert_eq!(result.next_poll_ms, 5_000, "the floor answered this poll");
+    result
+}
+
 #[tokio::test]
 async fn a_poll_from_now_reads_what_comes_after_it_in_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -129,52 +147,45 @@ async fn a_poll_from_now_reads_what_comes_after_it_in_order() {
     let caller = ctx(verified("alice"));
     logged(&state, &core, "orders", &[0]).await;
 
-    let first = core
-        .poll_events(&caller, params("orders.created", None))
-        .await
-        .unwrap();
+    let first = spaced_poll(&core, &caller, params("orders.created", None)).await;
     assert!(first.events.is_empty(), "a null cursor starts at now");
     assert!(!first.truncated && !first.has_more);
-    assert_eq!(first.next_poll_ms, 5_000);
     let cursor = first
         .cursor
         .clone()
         .expect("a type with replay has a cursor");
 
     logged(&state, &core, "orders", &[1, 2, 3]).await;
-    let second = core
-        .poll_events(&caller, params("orders.created", Some(cursor)))
-        .await
-        .unwrap();
+    let second = spaced_poll(&core, &caller, params("orders.created", Some(cursor))).await;
     assert_eq!(numbers(&second), vec![1, 2, 3]);
     assert!(!second.truncated && !second.has_more);
     assert!(second.events.iter().all(|e| e.name == "orders.created"));
 
-    let third = core
-        .poll_events(&caller, params("orders.created", second.cursor.clone()))
-        .await
-        .unwrap();
+    let third = spaced_poll(
+        &core,
+        &caller,
+        params("orders.created", second.cursor.clone()),
+    )
+    .await;
     assert!(third.events.is_empty());
-    let after_last = core
-        .poll_events(
-            &caller,
-            params("orders.created", second.events[2].cursor.clone()),
-        )
-        .await
-        .unwrap();
+    let after_last = spaced_poll(
+        &core,
+        &caller,
+        params("orders.created", second.events[2].cursor.clone()),
+    )
+    .await;
     assert!(
         after_last.events.is_empty(),
         "the last event's cursor is the poll's"
     );
 
     // An earlier cursor reads the same events again.
-    let replay = core
-        .poll_events(
-            &caller,
-            params("orders.created", second.events[0].cursor.clone()),
-        )
-        .await
-        .unwrap();
+    let replay = spaced_poll(
+        &core,
+        &caller,
+        params("orders.created", second.events[0].cursor.clone()),
+    )
+    .await;
     assert_eq!(numbers(&replay), vec![2, 3]);
 }
 
@@ -186,26 +197,18 @@ async fn a_paused_gateway_holds_polls_until_it_resumes() {
     let state = boot(&yaml(dir.path(), POLL)).await;
     let core = core_of(&state);
     let caller = ctx(verified("alice"));
-    let start = core
-        .poll_events(&caller, params("orders.created", None))
+    let start = spaced_poll(&core, &caller, params("orders.created", None))
         .await
-        .unwrap()
         .cursor;
     logged(&state, &core, "orders", &[1, 2]).await;
 
     core.admin_set_paused(true).await.unwrap();
-    let held = core
-        .poll_events(&caller, params("orders.created", start.clone()))
-        .await
-        .unwrap();
+    let held = spaced_poll(&core, &caller, params("orders.created", start.clone())).await;
     assert!(held.events.is_empty(), "a held poll answers no events");
     assert_eq!(held.cursor, start, "and the cursor it was given");
 
     core.admin_set_paused(false).await.unwrap();
-    let resumed = core
-        .poll_events(&caller, params("orders.created", start))
-        .await
-        .unwrap();
+    let resumed = spaced_poll(&core, &caller, params("orders.created", start)).await;
     assert_eq!(numbers(&resumed), vec![1, 2]);
 }
 
@@ -273,21 +276,17 @@ async fn a_cursor_the_log_cannot_resume_is_truncated_with_a_fresh_cursor() {
     let caller = ctx(verified("alice"));
     logged(&state, &core, "orders", &[1]).await;
 
-    let result = core
-        .poll_events(
-            &caller,
-            params("orders.created", Some("not-a-cursor".to_owned())),
-        )
-        .await
-        .unwrap();
+    let result = spaced_poll(
+        &core,
+        &caller,
+        params("orders.created", Some("not-a-cursor".to_owned())),
+    )
+    .await;
     assert!(result.truncated);
     assert!(result.events.is_empty());
     let fresh = result.cursor.expect("a fresh cursor");
     logged(&state, &core, "orders", &[2]).await;
-    let next = core
-        .poll_events(&caller, params("orders.created", Some(fresh)))
-        .await
-        .unwrap();
+    let next = spaced_poll(&core, &caller, params("orders.created", Some(fresh))).await;
     assert_eq!(numbers(&next), vec![2]);
     assert!(!next.truncated);
 }
@@ -298,30 +297,18 @@ async fn a_type_without_replay_continues_where_the_lease_stopped() {
     let state = boot(&yaml(dir.path(), POLL)).await;
     let core = core_of(&state);
     let caller = ctx(verified("alice"));
-    let first = core
-        .poll_events(&caller, params("pings", None))
-        .await
-        .unwrap();
+    let first = spaced_poll(&core, &caller, params("pings", None)).await;
     assert_eq!(first.cursor, None);
     logged(&state, &core, "pings", &[1, 2]).await;
-    let second = core
-        .poll_events(&caller, params("pings", None))
-        .await
-        .unwrap();
+    let second = spaced_poll(&core, &caller, params("pings", None)).await;
     assert_eq!(numbers(&second), vec![1, 2]);
     assert!(second.events.iter().all(|e| e.cursor.is_none()));
     assert_eq!(second.cursor, None);
-    let third = core
-        .poll_events(&caller, params("pings", None))
-        .await
-        .unwrap();
+    let third = spaced_poll(&core, &caller, params("pings", None)).await;
     assert!(third.events.is_empty());
 
     // Another principal has a lease of its own, from now.
-    let bob = core
-        .poll_events(&ctx(verified("bob")), params("pings", None))
-        .await
-        .unwrap();
+    let bob = spaced_poll(&core, &ctx(verified("bob")), params("pings", None)).await;
     assert!(bob.events.is_empty());
 }
 
@@ -578,30 +565,33 @@ async fn another_replica_answers_the_same_sequence_for_the_same_cursor() {
     let state = boot(&yaml(dir.path(), POLL)).await;
     let core = core_of(&state);
     let caller = ctx(verified("alice"));
-    let start = core
-        .poll_events(&caller, params("orders.created", None))
-        .await
-        .unwrap();
+    let start = spaced_poll(&core, &caller, params("orders.created", None)).await;
     logged(&state, &core, "orders", &[1, 2]).await;
 
     let other = boot(&yaml(dir.path(), POLL)).await;
-    let read_here = core
-        .poll_events(&caller, params("orders.created", start.cursor.clone()))
-        .await
-        .unwrap();
-    let read_there = core_of(&other)
-        .poll_events(&caller, params("orders.created", start.cursor.clone()))
-        .await
-        .unwrap();
+    let read_here = spaced_poll(
+        &core,
+        &caller,
+        params("orders.created", start.cursor.clone()),
+    )
+    .await;
+    let read_there = spaced_poll(
+        &core_of(&other),
+        &caller,
+        params("orders.created", start.cursor.clone()),
+    )
+    .await;
     assert_eq!(numbers(&read_here), vec![1, 2]);
     let ids = |result: &PollEventsResult| -> Vec<String> {
         result.events.iter().map(|e| e.event_id.clone()).collect()
     };
     assert_eq!(ids(&read_here), ids(&read_there));
     // Each replica's cursor resumes on the other.
-    let crossed = core
-        .poll_events(&caller, params("orders.created", read_there.cursor.clone()))
-        .await
-        .unwrap();
+    let crossed = spaced_poll(
+        &core,
+        &caller,
+        params("orders.created", read_there.cursor.clone()),
+    )
+    .await;
     assert!(crossed.events.is_empty() && !crossed.truncated);
 }

@@ -14,6 +14,10 @@ mod openapi_wiring;
 mod plugin_registry;
 mod policy_wiring;
 mod reload;
+mod reload_gate;
+mod reload_retry;
+#[cfg(test)]
+mod reload_tests;
 mod serve;
 mod storage_wiring;
 
@@ -44,6 +48,7 @@ pub(crate) use boot::build_from_config_adjusted;
 pub use boot::{build, build_from_config, build_from_sources, install_shared_services_in_process};
 pub(crate) use reload::reapply_config;
 pub use reload::{reload_config, reload_config_from_yaml};
+pub use reload_gate::GatewayStopping;
 pub use serve::run;
 
 pub(crate) use auth_wiring::*;
@@ -60,19 +65,33 @@ pub(crate) use storage_wiring::*;
 /// router clones the state into every layer, middleware and extractor of
 /// every request.
 #[derive(Clone)]
-pub struct AppState(Arc<AppStateInner>);
+pub struct AppState(Arc<Shared>);
+
+struct Shared {
+    inner: AppStateInner,
+    reloads: reload_gate::ReloadGate,
+}
+
+impl AppState {
+    pub(crate) fn reloads(&self) -> &reload_gate::ReloadGate {
+        &self.0.reloads
+    }
+}
 
 impl std::ops::Deref for AppState {
     type Target = AppStateInner;
 
     fn deref(&self) -> &AppStateInner {
-        &self.0
+        &self.0.inner
     }
 }
 
 impl From<AppStateInner> for AppState {
     fn from(inner: AppStateInner) -> Self {
-        Self(Arc::new(inner))
+        Self(Arc::new(Shared {
+            inner,
+            reloads: reload_gate::ReloadGate::default(),
+        }))
     }
 }
 

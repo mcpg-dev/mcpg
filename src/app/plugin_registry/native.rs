@@ -35,6 +35,27 @@ fn official_signing_keys() -> Result<Vec<[u8; 32]>> {
     Ok(keys)
 }
 
+/// Keeps the library of `loaded` in the process until the process ends. A
+/// reload frees the plugins of the old config, and a thread that a plugin
+/// leaves running must not lose its code.
+pub(crate) fn keep_library_loaded(
+    path: &std::path::Path,
+    loaded: &std::sync::Arc<mcpg_plugin_host::native_loader::LoadedNativePlugin>,
+) {
+    use std::collections::BTreeMap;
+    type File = (PathBuf, Option<String>, Option<std::time::SystemTime>);
+    static KEPT: std::sync::Mutex<
+        BTreeMap<File, std::sync::Arc<mcpg_plugin_host::native_loader::LoadedNativePlugin>>,
+    > = std::sync::Mutex::new(BTreeMap::new());
+
+    let written = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let file = (path.to_owned(), loaded.meta.artifact_hash.clone(), written);
+    KEPT.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(file)
+        .or_insert_with(|| std::sync::Arc::clone(loaded));
+}
+
 /// Build `NativeVerifyOptions` from the per-entry signature
 /// configuration on a [`PluginEntryConfig`].
 ///

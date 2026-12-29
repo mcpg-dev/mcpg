@@ -1,6 +1,6 @@
 [package]
 name = "mcpg"
-version = "0.12.6"
+version = "0.12.7"
 license = "Apache-2.0"
 edition = "2024"
 description = "MCPG gateway — the governed MCP endpoint. Binary: `mcpg`."
@@ -95,7 +95,7 @@ mcpg-plugin-storage-s3 = { git = "https://github.com/mcpg-dev/mcpg-plugin-storag
 mcpg-plugin-identity-oidc-core = { git = "https://github.com/mcpg-dev/mcpg-plugin-identity-oidc-core", tag = "v0.1.0-rc.28", version = "=0.1.0-rc.28" }
 # CP-attached integration: optional dep gated by the `cp-attached`
 # feature so the flagship `mcpg` build stays lean.
-mcpg-control-plane-client = { git = "https://github.com/mcpg-dev/mcpg-control-plane-client", tag = "v0.1.0-rc.29", version = "=0.1.0-rc.29", optional = true }
+mcpg-control-plane-client = { git = "https://github.com/mcpg-dev/mcpg-control-plane-client", tag = "v0.1.0-rc.31", version = "=0.1.0-rc.31", optional = true }
 # License claims + offline verification: the standalone plugin load
 # gate runs in every build, so this is NOT optional.
 mcpg-control-plane-license = { git = "https://github.com/mcpg-dev/mcpg-control-plane-license", tag = "v0.1.0-rc.25", version = "=0.1.0-rc.25" }

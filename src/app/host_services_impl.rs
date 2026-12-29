@@ -38,6 +38,11 @@ use mcpg_plugin_protocol::credential::{CredentialError, IssuedCredential};
 use mcpg_plugin_protocol::secret::{SecretError, SecretValue};
 use mcpg_plugin_protocol::types::PluginIdentity;
 
+use crate::backends::plugin_set::PluginSet;
+
+/// The reason of a call that a plugin makes after its set is freed.
+const REPLACED: &str = "a config reload replaced the plugins of this call";
+
 /// Concrete `HostServices` implementation wired through `PluginRegistry`.
 ///
 /// Held inside an `Arc` and threaded through `LateBoundHostServices`
@@ -46,12 +51,11 @@ use mcpg_plugin_protocol::types::PluginIdentity;
 /// fully-wired `GatewayHostServices` once boot finishes.
 ///
 /// `PluginRegistry`'s read-side methods all take `&self`, so the
-/// registry handle is a plain `Arc<PluginRegistry>` — no extra lock
-/// layer needed. Mutation happens behind the registry's own internal
-/// locks during boot + reload; once handed to the host services it's
-/// read-only for the bridge's lifetime.
+/// registry needs no extra lock layer. Mutation happens behind the
+/// registry's own internal locks during boot + reload; once handed to
+/// the host services it's read-only for the bridge's lifetime.
 pub struct GatewayHostServices {
-    registry: Arc<PluginRegistry>,
+    registry: PluginSet,
     /// The same `GatewayBackendHost` the statically-linked backends get,
     /// so dynamically-loaded (cdylib) backends reach identical
     /// credential resolution / response cache / revocation + rotation
@@ -65,9 +69,9 @@ pub struct GatewayHostServices {
 }
 
 impl GatewayHostServices {
-    pub fn new(registry: Arc<PluginRegistry>, backend_host: Arc<dyn BackendHost>) -> Self {
+    pub fn new(registry: &Arc<PluginRegistry>, backend_host: Arc<dyn BackendHost>) -> Self {
         Self {
-            registry,
+            registry: PluginSet::new(registry),
             backend_host,
             binding_owners: std::collections::HashMap::new(),
         }
@@ -97,8 +101,8 @@ impl GatewayHostServices {
     /// Re-checked on every call, so a plugin can only reach the schemes/kinds
     /// the operator granted it. An unknown alias or empty grant ⇒ no cover ⇒
     /// refused (fail-closed).
-    fn caller_covers(&self, alias: &str, required: &Capability) -> bool {
-        self.registry
+    fn caller_covers(registry: &PluginRegistry, alias: &str, required: &Capability) -> bool {
+        registry
             .granted_capabilities_for_alias(alias)
             .iter()
             .any(|granted| granted.covers(required))
@@ -152,11 +156,14 @@ impl HostServices for GatewayHostServices {
         let scheme = parse_scheme(uri).ok_or_else(|| SecretError::InvalidReference {
             message: format!("secret uri {uri:?} has no scheme"),
         })?;
+        let registry = self.registry.get().ok_or_else(|| SecretError::Backend {
+            reason: REPLACED.to_owned(),
+        })?;
         // The caller must hold SecretsRead for this scheme.
         let required = Capability::SecretsRead {
             schemes: vec![scheme.to_owned()],
         };
-        if !self.caller_covers(alias, &required) {
+        if !Self::caller_covers(&registry, alias, &required) {
             tracing::warn!(
                 plugin_alias = %alias,
                 scheme = %scheme,
@@ -170,7 +177,7 @@ impl HostServices for GatewayHostServices {
         // `SecretsRead{env}` no longer lets a compromised cdylib read EVERY
         // env var (`env://AWS_SECRET_ACCESS_KEY`) — only the `env://NAME`s its
         // config named. Boot-derived, fail-closed for unlisted resources.
-        if !self.registry.resource_resolve_allowed(alias, uri) {
+        if !registry.resource_resolve_allowed(alias, uri) {
             tracing::warn!(
                 plugin_alias = %alias,
                 scheme = %scheme,
@@ -185,12 +192,11 @@ impl HostServices for GatewayHostServices {
             .increment(1);
             return Err(SecretError::PermissionDenied);
         }
-        let provider = self
-            .registry
-            .secret_provider_for_scheme(scheme)
-            .ok_or_else(|| SecretError::UnsupportedScheme {
+        let provider = registry.secret_provider_for_scheme(scheme).ok_or_else(|| {
+            SecretError::UnsupportedScheme {
                 scheme: scheme.to_owned(),
-            })?;
+            }
+        })?;
         provider.get(uri).await
     }
 
@@ -207,8 +213,14 @@ impl HostServices for GatewayHostServices {
         //      without first resolving the issuer.
         //   2. Kind-precise gate (below, after the issuer resolves) — the
         //      caller must hold credential_issue for THIS issuer's kind.
+        let registry = self
+            .registry
+            .get()
+            .ok_or_else(|| CredentialError::Backend {
+                reason: REPLACED.to_owned(),
+            })?;
         let family = Capability::CredentialIssue { kinds: vec![] };
-        if !self.caller_covers(alias, &family) {
+        if !Self::caller_covers(&registry, alias, &family) {
             tracing::warn!(
                 plugin_alias = %alias,
                 "host issue_credential denied: plugin lacks the credential_issue capability"
@@ -232,7 +244,7 @@ impl HostServices for GatewayHostServices {
                 .ok_or_else(|| CredentialError::Misconfigured {
                     reason: format!("credential uri {uri:?} missing /<target>"),
                 })?;
-        let issuer = self.registry.credential_issuer(plugin_id).ok_or_else(|| {
+        let issuer = registry.credential_issuer(plugin_id).ok_or_else(|| {
             CredentialError::Misconfigured {
                 reason: format!("no credential_issuer plugin id={plugin_id:?}"),
             }
@@ -246,7 +258,7 @@ impl HostServices for GatewayHostServices {
         let required = Capability::CredentialIssue {
             kinds: vec![kind.clone()],
         };
-        if !self.caller_covers(alias, &required) {
+        if !Self::caller_covers(&registry, alias, &required) {
             tracing::warn!(
                 plugin_alias = %alias,
                 credential_kind = %kind,
@@ -266,11 +278,14 @@ impl HostServices for GatewayHostServices {
         let scheme = parse_scheme(uri).ok_or_else(|| ConfigError::InvalidReference {
             message: format!("config uri {uri:?} has no scheme"),
         })?;
+        let registry = self.registry.get().ok_or_else(|| ConfigError::Backend {
+            reason: REPLACED.to_owned(),
+        })?;
         // The caller must hold ConfigRead for this scheme.
         let required = Capability::ConfigRead {
             schemes: vec![scheme.to_owned()],
         };
-        if !self.caller_covers(alias, &required) {
+        if !Self::caller_covers(&registry, alias, &required) {
             tracing::warn!(
                 plugin_alias = %alias,
                 scheme = %scheme,
@@ -281,7 +296,7 @@ impl HostServices for GatewayHostServices {
         // Resource scope (layered on TOP of the scheme cap): the plugin may
         // only snapshot the concrete config resources its own config
         // references. Boot-derived, fail-closed for unlisted resources.
-        if !self.registry.resource_resolve_allowed(alias, uri) {
+        if !registry.resource_resolve_allowed(alias, uri) {
             tracing::warn!(
                 plugin_alias = %alias,
                 scheme = %scheme,
@@ -296,12 +311,11 @@ impl HostServices for GatewayHostServices {
             .increment(1);
             return Err(ConfigError::PermissionDenied);
         }
-        let provider = self
-            .registry
-            .config_provider_for_scheme(scheme)
-            .ok_or_else(|| ConfigError::UnsupportedScheme {
+        let provider = registry.config_provider_for_scheme(scheme).ok_or_else(|| {
+            ConfigError::UnsupportedScheme {
                 scheme: scheme.to_owned(),
-            })?;
+            }
+        })?;
         provider.snapshot(uri).await
     }
 
@@ -450,8 +464,17 @@ impl HostServices for GatewayHostServices {
         // the host-FFI credential-exfil path that otherwise bypassed the
         // `cred://`-is-config-origin invariant. The plugin-supplied identity
         // is NOT trusted to authorize this; the boot-derived allowlist is.
+        let registry = self
+            .registry
+            .get()
+            .ok_or_else(|| BackendHostError::Backend {
+                tool_name: alias.to_owned(),
+                cause: mcpg_plugin_protocol::BackendError::Transport {
+                    message: REPLACED.to_owned(),
+                },
+            })?;
         for key in mcpg_plugin_host::credential_resolver::collect_cred_refs(value) {
-            if !self.registry.cred_resolve_ref_key_allowed(alias, &key) {
+            if !registry.cred_resolve_ref_key_allowed(alias, &key) {
                 tracing::warn!(
                     plugin_alias = %alias,
                     cred_ref = %key,
@@ -614,6 +637,19 @@ mod tests {
         }
     }
 
+    /// Host services over `registry`, which stays for the test process: the
+    /// services do not own it.
+    fn services(registry: PluginRegistry) -> GatewayHostServices {
+        let registry = Arc::new(registry);
+        let services = GatewayHostServices::new(
+            &registry,
+            // An unwired stub: these tests end before the backend host.
+            mcpg_plugin_protocol::LateBoundBackendHost::new(),
+        );
+        std::mem::forget(registry);
+        services
+    }
+
     /// Build host services with one stub issuer + the given per-alias grants.
     fn services_with(
         issuer_id: &str,
@@ -632,16 +668,13 @@ mod tests {
         for (alias, cap) in grants {
             reg.record_granted_capabilities((*alias).to_owned(), vec![cap.clone()]);
         }
-        // `LateBoundBackendHost::new()` already returns an `Arc<Self>`; it's an
-        // unwired no-op stub here (issue_credential never touches backend_host).
-        let backend_host: Arc<dyn BackendHost> = mcpg_plugin_protocol::LateBoundBackendHost::new();
-        GatewayHostServices::new(Arc::new(reg), backend_host)
+        services(reg)
     }
 
     #[test]
     fn a_cache_call_is_keyed_by_a_binding_only_its_own_plugin_serves() {
         let backend_host: Arc<dyn BackendHost> = mcpg_plugin_protocol::LateBoundBackendHost::new();
-        let svc = GatewayHostServices::new(Arc::new(PluginRegistry::new()), backend_host)
+        let svc = GatewayHostServices::new(&Arc::new(PluginRegistry::new()), backend_host)
             .with_binding_owners(
                 [
                     (
@@ -778,8 +811,7 @@ mod tests {
             alias.to_owned(),
             refs.iter().map(|s| (*s).to_owned()).collect(),
         );
-        let backend_host: Arc<dyn BackendHost> = mcpg_plugin_protocol::LateBoundBackendHost::new();
-        GatewayHostServices::new(Arc::new(reg), backend_host)
+        services(reg)
     }
 
     #[tokio::test]
@@ -847,8 +879,7 @@ mod tests {
             alias.to_owned(),
             resources.iter().map(|s| (*s).to_owned()).collect(),
         );
-        let backend_host: Arc<dyn BackendHost> = mcpg_plugin_protocol::LateBoundBackendHost::new();
-        GatewayHostServices::new(Arc::new(reg), backend_host)
+        services(reg)
     }
 
     #[tokio::test]
@@ -883,8 +914,7 @@ mod tests {
             "backend-a".to_owned(),
             std::iter::once("env://ALLOWED_KEY".to_owned()).collect(),
         );
-        let backend_host: Arc<dyn BackendHost> = mcpg_plugin_protocol::LateBoundBackendHost::new();
-        let svc = GatewayHostServices::new(Arc::new(reg), backend_host);
+        let svc = services(reg);
         let denied = svc.resolve_secret("backend-a", "env://ALLOWED_KEY").await;
         assert!(
             matches!(denied, Err(SecretError::PermissionDenied)),

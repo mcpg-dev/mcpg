@@ -23,20 +23,16 @@
 //!
 //! # Concurrency
 //!
-//! [`super::reload_config`] is not internally serialized — multiple
-//! triggers (SIGHUP + admin endpoint + this watcher) could
-//! theoretically race. We don't add a mutex: the underlying
-//! [`arc_swap::ArcSwap::store`] is atomic and the final state
-//! converges on the last-winner config. In practice operators
-//! trigger reloads via one path at a time.
+//! Two triggers (SIGHUP + admin endpoint + this watcher) can build at
+//! the same time; [`super::reload_config`] lets them swap one after
+//! the other, and the config that swaps last serves.
 //!
 //! # Reload-error behaviour
 //!
-//! On a reload failure (e.g. validation error in the new config) we
-//! keep the *old* fingerprint as the baseline so the next poll
-//! retries. Operators get back-pressure-style retry instead of a
-//! single shot at a bad config — fix the YAML, save again, and the
-//! next poll picks it up.
+//! A reload that fails (e.g. validation error in the new config) is
+//! tried again with a growing wait ([`super::reload_retry`]). A file
+//! that changes is tried at the next poll: fix the YAML and save
+//! again, or put the old content back.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -45,7 +41,8 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use super::AppState;
+use super::reload_retry::RetryWait;
+use super::{AppState, GatewayStopping};
 
 /// Floor for `poll_interval_ms`. Sub-second polling burns disk I/O
 /// for no operator-visible benefit — config edits are not a high-
@@ -142,12 +139,21 @@ async fn watch_loop(state: AppState, paths: Vec<PathBuf>, interval: Duration) {
     // First tick fires immediately — drop it; we already snapshotted
     // the baseline above and don't want to reload right after boot.
     ticker.tick().await;
+    let mut retry: RetryWait<Vec<_>> = RetryWait::new(interval);
 
     loop {
-        ticker.tick().await;
+        let now = ticker.tick().await;
         let next = fingerprint_paths(&paths);
-        let changed = diff_paths(&last, &next);
+        let mut changed = diff_paths(&last, &next);
         if changed.is_empty() {
+            // The old content is back after a failed try: a reload of it ends
+            // the failure.
+            let Some(failed) = retry.failed_content() else {
+                continue;
+            };
+            changed = diff_paths(failed, &next);
+        }
+        if !retry.is_due(&next, now) {
             continue;
         }
         info!(
@@ -157,6 +163,10 @@ async fn watch_loop(state: AppState, paths: Vec<PathBuf>, interval: Duration) {
         let started = Instant::now();
         let prev_sha = state.config.load().canonical_sha256();
         let outcome = super::reload_config(&state).await;
+        if outcome.as_ref().is_err_and(|e| e.is::<GatewayStopping>()) {
+            info!("config-watch: the gateway is stopping; the watch ends");
+            return;
+        }
         let duration_ms = started.elapsed().as_millis() as u64;
 
         metrics::counter!("mcpg_config_reloads_total").increment(1);
@@ -173,11 +183,14 @@ async fn watch_loop(state: AppState, paths: Vec<PathBuf>, interval: Duration) {
                 (true, None)
             }
             Err(e) => {
+                let (failed_tries, wait) = retry.failed(next.clone(), now);
                 warn!(
                     error = %e,
                     duration_ms,
                     paths_changed = ?changed,
-                    "config-watch: reload failed; keeping current config and retrying on next poll"
+                    failed_tries,
+                    next_try_ms = wait.as_millis() as u64,
+                    "config-watch: reload failed; keeping current config and trying again after the wait or a change"
                 );
                 (false, Some(e.to_string()))
             }
@@ -211,9 +224,10 @@ async fn watch_loop(state: AppState, paths: Vec<PathBuf>, interval: Duration) {
 
         if success {
             // Adopt the new fingerprint as the baseline. On failure
-            // we deliberately keep `last` unchanged so the next poll
-            // sees the same delta and retries.
+            // `last` stays, so a later poll sees the same delta and
+            // tries again.
             last = next;
+            retry.succeeded();
         }
     }
 }

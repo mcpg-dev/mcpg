@@ -915,7 +915,8 @@ complete catalog.
 | OAuth | `mcpg_oauth_token_refresh_total` / `_refresh_error_total` / `_cache_hit_total` | `provider` |
 | Security | `mcpg_dns_rebinding_blocked_total` | — |
 | Security | `mcpg_credential_header_stripped_total` | — |
-| Config | `mcpg_config_reloads_total` | `outcome` |
+| Config | `mcpg_config_reloads_total` | — |
+| Config | `mcpg_config_reload_consecutive_failures` (gauge) | — |
 | Errors | `mcpg_errors_total` | `error_kind`, `binding` |
 
 Structured logging is JSON and carries `request_id`, `session_id`,

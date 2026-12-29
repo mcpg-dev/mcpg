@@ -469,10 +469,12 @@ pub async fn run(state: AppState) -> Result<()> {
         "initiating graceful shutdown"
     );
 
-    // Ship the CP agent's buffered tool-call samples before anything else
-    // stops. They are billable, and the transport has already stopped
-    // accepting new work, so this is the last moment they can be sent.
-    crate::runtime::cp::attach::shutdown_agent(shutdown_timeout).await;
+    // Before anything stops: a reload would start again what stops below.
+    state.reloads().close();
+
+    // Ship the buffered usage now, in case the drain below outlives the
+    // process. The agent stops after the drain and ships the rest.
+    crate::runtime::cp::attach::flush_usage();
 
     // Signal all subsystems to stop
     let _ = shutdown_tx.send(());
@@ -513,6 +515,18 @@ pub async fn run(state: AppState) -> Result<()> {
         info!(count, "extra transports closed");
     }
 
+    // A reload that was at its swap when the gate closed ends first: what
+    // stops below is then the runtime that serves.
+    if tokio::time::timeout(shutdown_timeout, state.reloads().idle())
+        .await
+        .is_err()
+    {
+        warn!(
+            timeout_secs = shutdown_timeout.as_secs(),
+            "a config reload did not end within the shutdown timeout; the gateway stops without it"
+        );
+    }
+
     // Cancel the pipeline reaper
     reaper_handle.abort();
     info!("pipeline reaper stopped");
@@ -537,6 +551,10 @@ pub async fn run(state: AppState) -> Result<()> {
             ),
         }
     }
+
+    // Stop the CP agent. The transports and the event dispatcher have ended,
+    // so every billable call and delivery is in its buffer.
+    crate::runtime::cp::attach::shutdown_agent(shutdown_timeout).await;
 
     // Stop the resource watchers. Each is a spawned task holding a poll timer
     // or an upstream subscription; nothing else ends them, so without this
@@ -606,20 +624,14 @@ pub async fn run(state: AppState) -> Result<()> {
         info!("admin API stopped");
     }
 
-    // Stop the file-watch reloader. Abort is safe — the watcher
-    // never holds runtime state across `await` points beyond the
-    // reload itself, and `reload_config` is idempotent against the
-    // shutdown path (the next config swap can't race with the
-    // shutdown signal because admin handle + transport are already
-    // torn down above).
+    // Stop the file-watch reloader. Abort is safe: a reload runs on a task of
+    // its own, and the closed reload gate refuses a new one.
     if let Some(handle) = config_watch_handle {
         handle.abort();
         info!("config-watch task stopped");
     }
 
-    // Same contract as the config watcher: abort is safe because the
-    // task holds no runtime state across await points beyond the reload
-    // itself, and the listeners are already torn down.
+    // Same contract as the config watcher.
     if let Some(handle) = secrets_watch_handle {
         handle.abort();
         info!("secrets-watch task stopped");

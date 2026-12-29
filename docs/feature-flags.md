@@ -170,8 +170,9 @@ The audit event id (`mcpg.config.feature_flags_active`) does not change
 ## SIGHUP / reload behaviour
 
 `feature_flags:` is reload-safe. `app::reload_config` calls
-`runtime::feature_flags::install(&new_config.feature_flags)` on every
-SIGHUP, which atomically updates the process-wide mirror. Hot-path
+`runtime::feature_flags::install(&new_config.feature_flags)` when the new
+config goes into service, which atomically updates the process-wide mirror. A
+reload that fails changes no flag. Hot-path
 readers see the new value on their next request. Operators
 verifying a rotation can:
 

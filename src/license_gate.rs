@@ -1964,7 +1964,7 @@ fn publish(status: &LicenseStatus) {
     let published = Arc::new(status.clone());
     #[cfg(test)]
     let _ = REPORTED_IN_TASK.try_with(|reported| {
-        *reported.borrow_mut() = Some(Arc::clone(&published));
+        *reported.lock().unwrap() = Some(Arc::clone(&published));
     });
     STATUS.store(Some(published));
 }
@@ -1974,15 +1974,23 @@ tokio::task_local! {
     /// The status the current test task last published. Every test that
     /// boots or reloads a gateway writes the global status, so a test that
     /// checks what it published itself reads this instead.
-    static REPORTED_IN_TASK: std::cell::RefCell<Option<Arc<LicenseStatus>>>;
+    static REPORTED_IN_TASK: Arc<std::sync::Mutex<Option<Arc<LicenseStatus>>>>;
 }
 
 /// Run `test` with its own record of the statuses it publishes.
 #[cfg(test)]
 pub(crate) async fn with_reported_status<F: std::future::Future>(test: F) -> F::Output {
-    REPORTED_IN_TASK
-        .scope(std::cell::RefCell::new(None), test)
-        .await
+    REPORTED_IN_TASK.scope(Arc::default(), test).await
+}
+
+/// `work` for a task of its own, which keeps the record of the test that
+/// starts it.
+#[cfg(test)]
+pub(crate) fn keeping_reported_status<F: std::future::Future>(
+    work: F,
+) -> impl std::future::Future<Output = F::Output> {
+    let record = REPORTED_IN_TASK.try_with(Arc::clone).unwrap_or_default();
+    REPORTED_IN_TASK.scope(record, work)
 }
 
 /// The status the current test last published, under
@@ -1990,7 +1998,7 @@ pub(crate) async fn with_reported_status<F: std::future::Future>(test: F) -> F::
 #[cfg(test)]
 pub(crate) fn reported_status() -> Option<Arc<LicenseStatus>> {
     REPORTED_IN_TASK
-        .try_with(|reported| reported.borrow().clone())
+        .try_with(|reported| reported.lock().unwrap().clone())
         .ok()
         .flatten()
 }

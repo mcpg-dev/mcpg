@@ -9,8 +9,12 @@ pub async fn reload_config(state: &AppState) -> Result<()> {
     // File layers are re-read from disk; inline (remote/base64) layers reuse
     // their boot snapshot — so a signal/admin reload picks up edited files
     // without silently dropping a URL/base64 layer.
-    let new_config = AppConfig::load_sources(&state.config_sources)?;
-    reload_with_config(state, new_config, config_dir_of(state)).await
+    let outcome = match AppConfig::load_sources(&state.config_sources) {
+        Ok(new_config) => reload_with_config(state, new_config, config_dir_of(state)).await,
+        Err(error) => Err(error),
+    };
+    state.reloads().count(&outcome);
+    outcome
 }
 
 /// The folder relative paths of the boot configuration resolve against
@@ -28,14 +32,19 @@ fn config_dir_of(state: &AppState) -> Option<std::path::PathBuf> {
 /// atomic ArcSwap swap as the disk-driven [`reload_config`]; on any error the
 /// gateway keeps its prior config + runtime (the swap only happens at the end).
 pub async fn reload_config_from_yaml(state: &AppState, yaml: &str) -> Result<()> {
-    let new_config = AppConfig::load_from_yaml_str(yaml)?;
-    reload_with_config(state, new_config, None).await
+    let outcome = match AppConfig::load_from_yaml_str(yaml) {
+        Ok(new_config) => reload_with_config(state, new_config, None).await,
+        Err(error) => Err(error),
+    };
+    state.reloads().count(&outcome);
+    outcome
 }
 
 /// Re-run the reload pipeline on the current base config. The registry
 /// syncer calls this after updating the overlay so the standard
 /// compose → validate → atomic-swap → `list_changed`-diff path applies
-/// it; nothing swaps outside that pipeline.
+/// it; nothing swaps outside that pipeline. It brings no new config, so it
+/// does not change the count of failed reloads.
 pub(crate) async fn reapply_config(state: &AppState) -> Result<()> {
     let base = state.base_config.load_full();
     // The base config is the boot configuration (or a pushed one, which
@@ -43,13 +52,122 @@ pub(crate) async fn reapply_config(state: &AppState) -> Result<()> {
     reload_with_config(state, (*base).clone(), config_dir_of(state)).await
 }
 
-/// Shared core of the two reload entry points: take a freshly-loaded config,
+/// Shared core of the reload entry points: take a freshly-loaded config,
 /// rebuild every subsystem, and atomically swap it in.
+///
+/// It runs on a task of its own: a caller that goes away does not end a
+/// reload between the swap and the shutdown of the replaced plugins.
+/// Fails with [`GatewayStopping`] once the gateway stops.
 pub(crate) async fn reload_with_config(
+    state: &AppState,
+    new_config: AppConfig,
+    config_dir: Option<std::path::PathBuf>,
+) -> Result<()> {
+    use tracing::Instrument as _;
+
+    let running = state.reloads().enter()?;
+    let state = state.clone();
+    let work = async move { rebuild_and_swap(&state, new_config, config_dir, running).await };
+    #[cfg(test)]
+    let work = crate::license_gate::keeping_reported_status(work);
+    tokio::spawn(work.in_current_span())
+        .await
+        .context("the reload did not end normally")?
+}
+
+/// What a reload has built and not put in service yet.
+#[derive(Default)]
+struct Built {
+    /// The plugins, until the new runtime takes them.
+    plugins: mcpg_plugin_host::PluginRegistry,
+    content_stores:
+        Option<std::sync::Arc<crate::runtime::content_store_registry::ContentStoreRegistry>>,
+    /// The watchers and the plugins of the new runtime.
+    runtime: Option<(
+        std::sync::Arc<crate::runtime::subscriptions::SubscriptionService>,
+        std::sync::Arc<mcpg_plugin_host::PluginRegistry>,
+    )>,
+}
+
+impl Built {
+    /// Stop the watchers, the plugins with the cluster coordinator, and the
+    /// content stores.
+    async fn discard(self) {
+        self.plugins.shutdown_all().await;
+        if let Some((subscriptions, plugins)) = self.runtime {
+            subscriptions.shutdown().await;
+            plugins.shutdown_all().await;
+        }
+        if let Some(content_stores) = self.content_stores {
+            content_stores
+                .shutdown(std::time::Duration::from_secs(5))
+                .await;
+        }
+    }
+}
+
+/// Build the new runtime and swap it in, or stop what was built for it.
+/// `running` is held until nothing of the reload is left to stop.
+async fn rebuild_and_swap(
+    state: &AppState,
+    new_config: AppConfig,
+    config_dir: Option<std::path::PathBuf>,
+    running: tokio::sync::OwnedRwLockReadGuard<()>,
+) -> Result<()> {
+    let mut built = Built::default();
+    match build_and_swap(state, new_config, config_dir, &mut built).await {
+        Ok(replaced) => {
+            let state = state.clone();
+            tokio::spawn(async move {
+                retire(&state, replaced).await;
+                drop(running);
+            });
+            Ok(())
+        }
+        Err(error) => {
+            built.discard().await;
+            Err(error)
+        }
+    }
+}
+
+/// Stop the plugins and the content stores of a replaced runtime once the
+/// calls that started on it have ended. New calls and the next reload do not
+/// wait for this.
+async fn retire(state: &AppState, replaced: std::sync::Arc<GatewayRuntime>) {
+    let limit =
+        std::time::Duration::from_millis(state.config.load().gateway.server.shutdown_timeout_ms);
+    if !state.reloads().unused(&replaced, limit).await {
+        warn!(
+            limit_ms = limit.as_millis() as u64,
+            "calls that started before the config reload still run; their plugins stop now"
+        );
+    }
+    let plugins = replaced.plugin_registry_arc();
+    let content_stores = replaced.content_stores().cloned();
+    drop(replaced);
+    // The last audit records of a call are written by tasks that hold only
+    // the plugins. A health probe holds them too, so this wait is short.
+    let written = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::sync::Arc::strong_count(&plugins) > 1 && tokio::time::Instant::now() < written {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    plugins.shutdown_all().await;
+    if let Some(content_stores) = content_stores {
+        content_stores
+            .shutdown(std::time::Duration::from_secs(5))
+            .await;
+    }
+}
+
+/// Returns the runtime it replaced, whose plugins still run. On an error,
+/// `built` holds what the caller has to stop.
+async fn build_and_swap(
     state: &AppState,
     mut new_config: AppConfig,
     config_dir: Option<std::path::PathBuf>,
-) -> Result<()> {
+    built: &mut Built,
+) -> Result<std::sync::Arc<GatewayRuntime>> {
     new_config
         .resolve_schema_refs(config_dir.as_deref())
         .await?;
@@ -73,16 +191,16 @@ pub(crate) async fn reload_with_config(
         new_config = merged;
     }
 
-    crate::runtime::feature_flags::install(&new_config.feature_flags);
-
     let jwt_verifier = build_jwt_verifier(&new_config).await?;
     let oidc_resolver = build_oidc_resolver(&new_config)?.map(std::sync::Arc::new);
 
     // Mirror the boot ordering on the reload path: build the new
     // plugin registry first, then extract the cluster coordinator and
     // let capabilities inherit primitives from it.
+    #[cfg(test)]
+    state.reloads().probe.watch(&mut built.plugins);
     let PluginBundle {
-        registry: plugin_registry,
+        registry,
         backend_late_host,
         host_services_late,
         config_overlay: config_overlay_outcome,
@@ -96,15 +214,18 @@ pub(crate) async fn reload_with_config(
         resolved_secret_refs,
         secrets_digest,
         authorization_server,
-    } = build_plugin_registry(
+    } = build_plugin_registry_in(
+        &mut built.plugins,
         &mut new_config,
         jwt_verifier.as_ref(),
         oidc_resolver.clone(),
         &withheld_backend_kinds,
     )
     .await?;
+    built.plugins = registry;
+    built.content_stores = content_stores.clone();
 
-    let cluster_backend = plugin_registry.cluster_backend();
+    let cluster_backend = built.plugins.cluster_backend();
 
     // Rebuild the opt-in state cipher from the reloaded config (the
     // key env-ref may have been added/removed across a hot reload).
@@ -137,7 +258,7 @@ pub(crate) async fn reload_with_config(
         new_config.mcp.configurations.pipelines.store.as_ref(),
         "pipelines",
         cluster_backend.as_ref(),
-        &plugin_registry,
+        &built.plugins,
         mcpg_plugin_protocol::store::StoreRole::Pipeline,
     )
     .await?;
@@ -155,7 +276,7 @@ pub(crate) async fn reload_with_config(
         new_config.mcp.capabilities.tasks.store.as_ref(),
         "tasks",
         cluster_backend.as_ref(),
-        &plugin_registry,
+        &built.plugins,
         mcpg_plugin_protocol::store::StoreRole::Task,
     )
     .await?;
@@ -169,7 +290,7 @@ pub(crate) async fn reload_with_config(
             new_config.mcp.configurations.subscriptions.store.as_ref(),
             "subscriptions",
             cluster_backend.as_ref(),
-            &plugin_registry,
+            &built.plugins,
             mcpg_plugin_protocol::store::StoreRole::Subscription,
         )
         .await?;
@@ -192,7 +313,7 @@ pub(crate) async fn reload_with_config(
                 new_idempotency_cfg.store.as_ref(),
                 "idempotency",
                 cluster_backend.as_ref(),
-                &plugin_registry,
+                &built.plugins,
                 mcpg_plugin_protocol::store::StoreRole::Custom("idempotency".to_owned()),
             )
             .await?;
@@ -225,7 +346,7 @@ pub(crate) async fn reload_with_config(
     };
 
     let (watched_resources, watched_templates) =
-        super::boot::resolved_resource_watches(&new_config, &plugin_registry).await?;
+        super::boot::resolved_resource_watches(&new_config, &built.plugins).await?;
     let mut new_runtime = GatewayRuntime::try_new_with_runtime_controls_and_cache(
         "mcpg",
         env!("CARGO_PKG_VERSION"),
@@ -331,10 +452,14 @@ pub(crate) async fn reload_with_config(
         } else {
             None
         },
-        plugin_registry,
+        &mut built.plugins,
         credential_cache,
         policy_chain.clone(),
     )?;
+    built.runtime = Some((
+        new_runtime.subscriptions().clone(),
+        new_runtime.plugin_registry_arc(),
+    ));
 
     new_runtime.set_content_stores(content_stores.clone());
     new_runtime.set_secrets_digest(secrets_digest);
@@ -423,6 +548,14 @@ pub(crate) async fn reload_with_config(
         .attach_cluster(fleet_watch.clone())
         .await;
     let new_watch_engine = new_runtime.watch_engine.clone();
+
+    #[cfg(test)]
+    state.reloads().probe.before_swap.pass().await;
+
+    // One reload at a time from here to its end, and none once the gateway
+    // stops.
+    let _swap = state.reloads().enter_swap().await?;
+
     // CP-attached hooks are installed once, at attach time; a fresh runtime
     // starts on the no-op defaults, so they must be carried across every
     // reload or the CP stops receiving its own telemetry.
@@ -453,10 +586,11 @@ pub(crate) async fn reload_with_config(
     // `GatewayBackendHost` on the late-bound host the LLM plugin
     // received during `build_plugin_registry`. See `run` for the
     // rationale.
+    let rotations;
     {
         let plugin_registry_arc = new_runtime.plugin_registry_arc();
         let mut host = crate::backends::host::GatewayBackendHost::new(
-            plugin_registry_arc,
+            &plugin_registry_arc,
             &new_config.mcp.capabilities.tools,
             8,
             content_stores.clone(),
@@ -470,33 +604,7 @@ pub(crate) async fn reload_with_config(
             new_runtime.pre_dispatch_policy_arc(),
         );
         let host = std::sync::Arc::new(host);
-
-        // Secret rotation: cancel the PREVIOUS watcher set, then respawn
-        // against the new registry. The set is held in AppState and
-        // cancelled-before-replace (honoring SecretWatcherSet's reload
-        // contract) so a reload doesn't leak a watcher set and its tasks
-        // still bound to the swapped-out registry.
-        {
-            let mut watcher_guard = state.secret_watcher.lock().await;
-            if let Some(old) = watcher_guard.take() {
-                old.cancel().await;
-            }
-            if !resolved_secret_refs.is_empty() {
-                let broadcaster = host.secret_rotation_broadcaster();
-                let fan_out: mcpg_plugin_host::secret_watcher::RotationFanOut =
-                    std::sync::Arc::new(move |secret_ref: &str, version: u64| -> usize {
-                        broadcaster.notify(secret_ref, version)
-                    });
-                let watcher_set = mcpg_plugin_host::secret_watcher::SecretWatcherSet::spawn(
-                    new_runtime.plugin_registry_arc(),
-                    resolved_secret_refs.clone(),
-                    fan_out,
-                    mcpg_plugin_host::secret_watcher::DEFAULT_DEBOUNCE,
-                )
-                .await;
-                *watcher_guard = Some(watcher_set);
-            }
-        }
+        rotations = host.secret_rotation_broadcaster();
 
         // Mirror the boot-time wiring: replay every buffered backend
         // plugin subscription onto the new `GatewayBackendHost` so
@@ -511,20 +619,17 @@ pub(crate) async fn reload_with_config(
         // `host` (GatewayBackendHost) is passed so the backend
         // host-FFI slots also re-bind to the fresh registry.
         let gateway_host_services = std::sync::Arc::new(
-            crate::app::host_services_impl::GatewayHostServices::new(
-                new_runtime.plugin_registry_arc(),
-                host,
-            )
-            .with_binding_owners(crate::app::host_services_impl::binding_owners(
-                &new_config,
-                &new_runtime.plugin_registry_arc(),
-            )),
+            crate::app::host_services_impl::GatewayHostServices::new(&plugin_registry_arc, host)
+                .with_binding_owners(crate::app::host_services_impl::binding_owners(
+                    &new_config,
+                    &plugin_registry_arc,
+                )),
         );
         host_services_late.set(gateway_host_services);
     }
 
     // Capture old inventory for list_changed diffing
-    let old_runtime = state.runtime.load();
+    let old_runtime = state.runtime.load_full();
     let (old_tools, old_prompts, old_resources) = old_runtime.inventory_names();
     let (new_tools, new_prompts, new_resources) = new_runtime.inventory_names();
     let session_store = state.session_store.clone();
@@ -556,6 +661,37 @@ pub(crate) async fn reload_with_config(
         None => None,
     };
 
+    // Nothing below can fail: `built` goes into service. Until here the
+    // secret watchers of the running runtime stay, because a refused reload
+    // must leave them.
+    *built = Built::default();
+
+    // Secret rotation: cancel the PREVIOUS watcher set, then respawn
+    // against the new registry. The set is held in AppState and
+    // cancelled-before-replace (honoring SecretWatcherSet's reload
+    // contract) so a reload doesn't leak a watcher set and its tasks
+    // still bound to the swapped-out registry.
+    {
+        let mut watcher_guard = state.secret_watcher.lock().await;
+        if let Some(old) = watcher_guard.take() {
+            old.cancel().await;
+        }
+        if !resolved_secret_refs.is_empty() {
+            let fan_out: mcpg_plugin_host::secret_watcher::RotationFanOut =
+                std::sync::Arc::new(move |secret_ref: &str, version: u64| -> usize {
+                    rotations.notify(secret_ref, version)
+                });
+            let watcher_set = mcpg_plugin_host::secret_watcher::SecretWatcherSet::spawn(
+                new_runtime.plugin_registry_arc(),
+                resolved_secret_refs,
+                fan_out,
+                mcpg_plugin_host::secret_watcher::DEFAULT_DEBOUNCE,
+            )
+            .await;
+            *watcher_guard = Some(watcher_set);
+        }
+    }
+
     // Build the reloaded health-prober config BEFORE `new_config` is
     // moved into the swap below. The prober itself is (re)started after the
     // swap so it targets the new registry.
@@ -572,7 +708,10 @@ pub(crate) async fn reload_with_config(
         };
 
     // Atomically swap config, runtime, overlay, and policy chain
+    crate::runtime::feature_flags::install(&new_config.feature_flags);
     state.runtime.store(Arc::new(new_runtime));
+    #[cfg(test)]
+    state.reloads().probe.after_swap.pass().await;
     // The new runtime hears the fleet from here on, the old one no more;
     // what is told in between, the cancellation backstop and the recorded
     // ends of sessions recover.
@@ -626,18 +765,6 @@ pub(crate) async fn reload_with_config(
     // its coordinator can still release the watch shards.
     old_runtime.subscriptions().shutdown().await;
     new_watch_engine.attach_cluster(fleet_watch).await;
-    // Drain the OLD registry's plugin background state, otherwise every old
-    // plugin's background tasks/buffers (sinks, transports, providers, …)
-    // would leak until process exit. The new runtime is already live, so the
-    // old one is detached — safe to drain.
-    old_runtime.plugin_registry().shutdown_all().await;
-    // Likewise drain the OLD runtime's built content-store profiles
-    // (held outside the plugin registry) so a reload flushes them too.
-    if let Some(content_stores) = old_runtime.content_stores() {
-        content_stores
-            .shutdown(std::time::Duration::from_secs(5))
-            .await;
-    }
 
     // Re-wire the cluster audit emitter + start a
     // fresh watch_peers subscriber on the new registry. The prior
@@ -725,5 +852,5 @@ pub(crate) async fn reload_with_config(
     }
 
     info!("gateway runtime reloaded successfully");
-    Ok(())
+    Ok(old_runtime)
 }

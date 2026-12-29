@@ -419,11 +419,13 @@ pub async fn events_purge(
 ///
 /// Parameterless. Returns `200 OK` on a successful reload, `500` on
 /// failure (the body's `error` carries the cause; the previous config
-/// remains live).
+/// remains live), and `503` when the gateway is stopping.
 pub async fn reload_config_handler(State(svc): State<SharedAdmin>) -> impl IntoResponse {
     let result = svc.reload_config().await;
     let status = if result.ok {
         StatusCode::OK
+    } else if result.stopping {
+        StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
     };

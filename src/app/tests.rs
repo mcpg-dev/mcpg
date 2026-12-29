@@ -4065,3 +4065,62 @@ fn clustered_operations_live_in_the_coordinators_kv() {
         "no operations without their config"
     );
 }
+
+/// A plugin keeps its host services, and they must not keep the plugin set. The
+/// library stays loaded, because a thread of the plugin can still run in it.
+#[tokio::test]
+async fn a_reload_frees_the_plugins_it_replaces_and_keeps_their_library_loaded() {
+    let Some(so) = hello_native_cdylib() else {
+        return;
+    };
+    let mut config = raw_native_entry_config(&so, "dev.mcpg.testing.hello-native", None);
+    let probe = &mut config.observability.plugin_health_probe;
+    (probe.interval_ms, probe.probe_timeout_ms) = (200, 100);
+    let state = build_from_config(config, Vec::new())
+        .await
+        .expect("the gateway boots");
+    let replaced = std::sync::Arc::downgrade(&state.runtime.load().plugin_registry_arc());
+
+    reload_config_from_yaml(&state, "observability: { logs: { enabled: false } }")
+        .await
+        .expect("the reload");
+
+    // The health prober holds the old plugins for up to one probe interval.
+    let freed = async {
+        while replaced.strong_count() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(20), freed)
+        .await
+        .expect("the old plugins are still held");
+    #[cfg(target_os = "linux")]
+    {
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("readable");
+        let name = so.file_name().expect("a file").to_str().expect("UTF-8");
+        assert!(maps.contains(name), "the library is not loaded any more");
+    }
+}
+
+#[tokio::test]
+async fn a_reload_frees_the_content_stores_of_the_config_it_replaces() {
+    const QUIET: &str = "observability: { logs: { enabled: false } }";
+    let config = AppConfig::load_from_yaml_str(QUIET).expect("the config loads");
+    let state = build_from_config(config, Vec::new())
+        .await
+        .expect("the gateway boots");
+    let replaced = {
+        let runtime = state.runtime.load();
+        let stores = runtime.content_stores().expect("the default store");
+        std::sync::Arc::downgrade(stores.by_id(stores.default_id()).expect("registered"))
+    };
+    // Let the periodic sweep of the store start.
+    tokio::task::yield_now().await;
+
+    reload_config_from_yaml(&state, QUIET)
+        .await
+        .expect("the reload");
+
+    state.reloads().idle().await;
+    assert_eq!(replaced.strong_count(), 0, "the old store is still in use");
+}

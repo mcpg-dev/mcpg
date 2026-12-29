@@ -12,8 +12,8 @@
 //! fingerprinting rather than inotify, because a Kubernetes Secret
 //! volume rotates by swapping the `..data` symlink — a polling reader
 //! that follows symlinks sees the new bytes whichever way the write
-//! landed. A reload failure keeps the previous fingerprint set as the
-//! baseline so the next tick retries.
+//! landed. A reload that fails is tried again with a growing wait
+//! ([`super::reload_retry`]); a file that changes is tried at the next tick.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,8 @@ use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
-use super::AppState;
+use super::reload_retry::RetryWait;
+use super::{AppState, GatewayStopping};
 
 /// Floor for `poll_interval_ms`, matching the config watcher.
 const MIN_POLL_INTERVAL_MS: u64 = 1000;
@@ -111,12 +112,21 @@ async fn watch_loop(state: AppState, dir: PathBuf, interval: Duration) {
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The first tick fires immediately; the baseline is already taken.
     ticker.tick().await;
+    let mut retry = RetryWait::new(interval);
 
     loop {
-        ticker.tick().await;
+        let now = ticker.tick().await;
         let next = fingerprint_dir(&dir);
-        let changed = diff_keys(&last, &next);
+        let mut changed = diff_keys(&last, &next);
         if changed.is_empty() {
+            // The old values are back after a failed try: a reload of them
+            // ends the failure.
+            let Some(failed) = retry.failed_content() else {
+                continue;
+            };
+            changed = diff_keys(failed, &next);
+        }
+        if !retry.is_due(&next, now) {
             continue;
         }
         info!(
@@ -126,6 +136,10 @@ async fn watch_loop(state: AppState, dir: PathBuf, interval: Duration) {
         let started = Instant::now();
         let prev_sha = state.config.load().canonical_sha256();
         let outcome = super::reload_config(&state).await;
+        if outcome.as_ref().is_err_and(|e| e.is::<GatewayStopping>()) {
+            info!("secrets-watch: the gateway is stopping; the watch ends");
+            return;
+        }
         let duration_ms = started.elapsed().as_millis() as u64;
 
         metrics::counter!("mcpg_config_reloads_total").increment(1);
@@ -142,11 +156,14 @@ async fn watch_loop(state: AppState, dir: PathBuf, interval: Duration) {
                 (true, None)
             }
             Err(e) => {
+                let (failed_tries, wait) = retry.failed(next.clone(), now);
                 warn!(
                     error = %format!("{e:#}"),
                     duration_ms,
                     keys_changed = ?changed,
-                    "secrets-watch: reload failed; keeping current config and retrying on next poll"
+                    failed_tries,
+                    next_try_ms = wait.as_millis() as u64,
+                    "secrets-watch: reload failed; keeping current config and trying again after the wait or a change"
                 );
                 (false, Some(format!("{e:#}")))
             }
@@ -174,6 +191,7 @@ async fn watch_loop(state: AppState, dir: PathBuf, interval: Duration) {
 
         if success {
             last = next;
+            retry.succeeded();
         }
     }
 }
