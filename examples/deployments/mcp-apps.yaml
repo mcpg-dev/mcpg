@@ -34,13 +34,13 @@ cluster:
 
 # The `mock` backend behind every binding below is a plugin; the gateway links
 # none in, so this entry is what makes `kind: mock` resolve. It pulls from the
-# public plugin channel at boot — keep the version in step with the gateway
-# you run.
+# public plugin channel at boot; `protocol-1` is the newest release for the
+# plugin protocol of the gateway.
 plugins:
   - id: dev.mcpg.backend.mock
     class: backend
     source:
-      oci: "ghcr.io/mcpg-dev/plugins/backend-mock:0.1.0-alpha.16"
+      oci: "ghcr.io/mcpg-dev/plugins/backend-mock:protocol-1"
 
 mcp:
   capabilities:

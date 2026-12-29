@@ -28,7 +28,7 @@ This is *application-layer* multi-tenancy. Subdomain-based routing (different ho
 | `gateway.server.max_sessions_per_tenant` | Per-SLA-tier cap. 100 is a starting point; 0 = unlimited. |
 | `governance.access.oidc_oauth.providers`, `config.providers` of the `dev.mcpg.identity.oidc` entry | Your IdP's issuer and the audience it issues for this gateway, the same in both places. |
 | `config.default_limit` / `default_window_ms` / `default_burst` of the `dev.mcpg.rate-limit` entry | Rate-limit budget — pick by tenant tier. For per-tool overrides add a `rules:` entry; for multi-tier limits register multiple plugin entries with different `id`s. |
-| `plugins[*].source.oci` | The plugin releases that match the gateway you run, or your mirror of them. |
+| `plugins[*].source.oci` | The exact plugin versions that you tested with your gateway, or your mirror of them. `protocol-1` is the newest release. |
 | `mcp.capabilities.tools[1].governance.allow_if` | The CEL expression resolving "is this caller an admin?". Adapt to your IdP's group claim shape. |
 
 ## Required env vars

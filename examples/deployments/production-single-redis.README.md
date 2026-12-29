@@ -23,7 +23,7 @@ Single-instance production gateway with Redis-backed cluster primitives. The "Re
 | `governance.access.oidc_oauth.providers[0].issuer` | Your IdP's issuer URL. |
 | `governance.access.oidc_oauth.providers[0].audiences` | The audience claim your IdP issues for this gateway. |
 | `config.providers` of the `dev.mcpg.identity.oidc` entry | Keep equal to `governance.access.oidc_oauth.providers`. |
-| `plugins[*].source.oci` | The plugin releases that match the gateway you run, or your mirror of them. |
+| `plugins[*].source.oci` | The exact plugin versions that you tested with your gateway, or your mirror of them. `protocol-1` is the newest release. |
 | `governance.audit.sinks[0].config.path` | Audit log file your filebeat / vector / fluentbit forwarder watches. |
 | `license.token_file` | Where your MCPG-issued license token is mounted. The gateway verifies it against the MCPG issuer keys built into the binary, so no key is configured. |
 | `mcp.capabilities.tools` | Replace the placeholder binding with your tools. |

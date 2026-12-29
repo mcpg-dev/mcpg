@@ -1,6 +1,6 @@
 [package]
 name = "mcpg"
-version = "0.12.5"
+version = "0.12.6"
 license = "Apache-2.0"
 edition = "2024"
 description = "MCPG gateway — the governed MCP endpoint. Binary: `mcpg`."
@@ -71,14 +71,14 @@ mcpg-plugin-protocol = { git = "https://github.com/mcpg-dev/mcpg-plugin-protocol
 mcpg-tunnel-proto = { git = "https://github.com/mcpg-dev/mcpg-tunnel-proto", tag = "v0.1.0-rc.24", version = "=0.1.0-rc.24" }
 mcpg-tunnel-agent = { git = "https://github.com/mcpg-dev/mcpg-tunnel-agent", tag = "v0.1.0-rc.24", version = "=0.1.0-rc.24" }
 mcpg-glob = { git = "https://github.com/mcpg-dev/mcpg-glob", tag = "v0.1.0-rc.24", version = "=0.1.0-rc.24" }
-mcpg-plugin-host = { git = "https://github.com/mcpg-dev/mcpg-plugin-host", tag = "v0.1.0-rc.36", version = "=0.1.0-rc.36" }
+mcpg-plugin-host = { git = "https://github.com/mcpg-dev/mcpg-plugin-host", tag = "v0.1.0-rc.38", version = "=0.1.0-rc.38" }
 # `static-firstparty` enables the `HostHandle::from_services` path used at
 # boot to install the unified host surface on statically linked first-party
 # plugins — the gateway never goes through the FFI vtable for its own
 # builtins.
-mcpg-plugin-sdk = { git = "https://github.com/mcpg-dev/mcpg-plugin-sdk", tag = "v0.1.0-rc.36", version = "=0.1.0-rc.36", features = ["static-firstparty"] }
+mcpg-plugin-sdk = { git = "https://github.com/mcpg-dev/mcpg-plugin-sdk", tag = "v0.1.0-rc.38", version = "=0.1.0-rc.38", features = ["static-firstparty"] }
 mcpg-plugin-storage-builtin = { git = "https://github.com/mcpg-dev/mcpg-plugin-storage-builtin", tag = "v0.1.0-rc.28", version = "=0.1.0-rc.28" }
-mcpg-plugin-storage-s3 = { git = "https://github.com/mcpg-dev/mcpg-plugin-storage-s3", tag = "v0.1.0-rc.36", version = "=0.1.0-rc.36", optional = true }
+mcpg-plugin-storage-s3 = { git = "https://github.com/mcpg-dev/mcpg-plugin-storage-s3", tag = "v0.1.0-rc.38", version = "=0.1.0-rc.38", optional = true }
 # The only backend linked into the binary: the mock fixture the quickstart
 # templates bind, so `mcpg config init` → boot → `tools/call` works with no
 # artefact to build. It carries no transport machinery (no client stack) and
@@ -200,22 +200,22 @@ libc = "0.2"
 # runtime's #[cfg(test)] fallback constructs them statically here. Dev-only
 # ⇒ the release `mcpg` binary links none of them (nor their client stacks,
 # e.g. sqlx). The exception is the mock fixture, a real dependency above.
-mcpg-plugin-backend-sql = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-sql", tag = "v0.2.15", version = "=0.2.15" }
-mcpg-plugin-backend-http = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-http", tag = "v0.2.10", version = "=0.2.10" }
+mcpg-plugin-backend-sql = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-sql", tag = "v0.2.16", version = "=0.2.16" }
+mcpg-plugin-backend-http = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-http", tag = "v0.2.11", version = "=0.2.11" }
 # The version req keeps this dev-dep in the published manifest as a git+tag
 # reference: the in-src runtime tests compile against the mock backend, so a
 # standalone build needs it — unlike the rest of these, which only the
 # non-shipping tests/ directory uses.
-mcpg-plugin-backend-mock = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-mock", tag = "v0.1.14", version = "=0.1.14" }
-mcpg-plugin-backend-soap = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-soap", tag = "v0.1.14", version = "=0.1.14" }
-mcpg-plugin-backend-ldap = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-ldap", tag = "v0.1.14", version = "=0.1.14" }
-mcpg-plugin-backend-mssql = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-mssql", tag = "v0.1.14", version = "=0.1.14" }
-mcpg-plugin-backend-amqp = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-amqp", tag = "v0.1.14", version = "=0.1.14" }
-mcpg-plugin-backend-email = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-email", tag = "v0.1.14", version = "=0.1.14" }
-mcpg-plugin-backend-sftp = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-sftp", tag = "v0.1.14", version = "=0.1.14" }
-mcpg-plugin-backend-command = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-command", tag = "v0.2.13", version = "=0.2.13" }
-mcpg-plugin-backend-openapi = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-openapi", tag = "v0.1.14", version = "=0.1.14" }
-mcpg-plugin-transform-jsonata = { git = "https://github.com/mcpg-dev/mcpg-plugin-transform-jsonata", tag = "v0.1.14", version = "=0.1.14" }
+mcpg-plugin-backend-mock = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-mock", tag = "v0.1.15", version = "=0.1.15" }
+mcpg-plugin-backend-soap = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-soap", tag = "v0.1.15", version = "=0.1.15" }
+mcpg-plugin-backend-ldap = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-ldap", tag = "v0.1.15", version = "=0.1.15" }
+mcpg-plugin-backend-mssql = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-mssql", tag = "v0.1.15", version = "=0.1.15" }
+mcpg-plugin-backend-amqp = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-amqp", tag = "v0.1.15", version = "=0.1.15" }
+mcpg-plugin-backend-email = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-email", tag = "v0.1.15", version = "=0.1.15" }
+mcpg-plugin-backend-sftp = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-sftp", tag = "v0.1.15", version = "=0.1.15" }
+mcpg-plugin-backend-command = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-command", tag = "v0.2.14", version = "=0.2.14" }
+mcpg-plugin-backend-openapi = { git = "https://github.com/mcpg-dev/mcpg-plugin-backend-openapi", tag = "v0.1.15", version = "=0.1.15" }
+mcpg-plugin-transform-jsonata = { git = "https://github.com/mcpg-dev/mcpg-plugin-transform-jsonata", tag = "v0.1.15", version = "=0.1.15" }
 criterion = { version = "0.8", features = ["html_reports"] }
 
 # Turns on cluster-api's shared KV contract battery for the built-in

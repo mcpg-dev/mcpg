@@ -15,13 +15,15 @@
 //!
 //! ```text
 //! $ mcpg config check config.yaml
-//! ✓ config.yaml: valid (12 bindings, 3 plugins, audit + observability on)
+//! ✓ config.yaml: valid (12 bindings, 3 plugins, audit on, observability on)
+//!   not checked: the plugins. The gateway loads them at its start, …
 //!
 //! $ mcpg config check base.yaml production.yaml
 //! ✓ base.yaml + production.yaml: valid (8 bindings, audit on)
 //!
 //! $ mcpg config check login.yaml
 //! ✓ login.yaml: valid (3 bindings, 1 plugins)
+//!   not checked: the plugins. …
 //!   interactive sign-in through https://acme.okta.com (client `0oa1agent`); …
 //!   register this sign-in redirect URI at the IdP: https://mcp.acme.example/oauth/callback
 //!   …
@@ -116,6 +118,13 @@ pub fn run_code(args: Vec<String>) -> u8 {
         Ok(cfg) => {
             let summary = config_summary(&cfg);
             println!("\u{2713} {label}: valid ({summary})");
+            if !cfg.plugins.is_empty() {
+                println!(
+                    "  not checked: the plugins. The gateway loads them at its start, \
+                     and only then sees a wrong version, a missing grant or a wrong \
+                     setting of a plugin"
+                );
+            }
             for line in crate::config::interactive_login_summary(&cfg) {
                 println!("  {line}");
             }

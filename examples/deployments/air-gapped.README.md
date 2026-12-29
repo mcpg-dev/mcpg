@@ -8,8 +8,8 @@ Zero-outbound deployment for secured networks: no OCI plugin pulls, no remote OI
 - Static JWKS auth (`governance.access.jwks`) — gateway never contacts the IdP. You pre-stage the JWK Set yourself.
 - `storage.providers[0].kind: file_system` rooted at `/var/lib/mcpg/storage`.
 - `governance.audit` writes hash-chained JSON Lines to a local file at `/var/log/mcpg/audit.log`.
-- `plugins: []` — the flat plugin array starts empty. Add entries directly (no `entries:` wrapper) with `source.path:` references once you have a pre-staged plugin tree.
-- Logs to file (not stderr); local Prometheus scrape on `127.0.0.1:9090`.
+- `plugins` loads two pre-staged archives through `source.path`: `backend-mock.zip` for the example binding and `observability-prometheus.zip` for the metrics sink. Stage both before the first boot, or the gateway refuses to start.
+- Logs to file (not stderr); Prometheus metrics at `/metrics` on the gateway's own listener.
 
 ## What to change
 
@@ -19,7 +19,7 @@ Zero-outbound deployment for secured networks: no OCI plugin pulls, no remote OI
 | `governance.access.jwks.issuer` / `audience` | Your internal IdP's issuer + the audience claim it issues for the gateway. |
 | `governance.audit.sinks[0].config.path` | Writable audit log file your local collector watches. |
 | `storage.providers[0].config.root` | Writable directory for content-store blobs. |
-| `plugins[]` | Add entries pointing to your pre-staged `.zip` files. |
+| `plugins[]` | Replace the example entries with entries for your pre-staged `.zip` files. |
 
 ## Pre-staging plugins
 
@@ -41,16 +41,22 @@ plugins:
     source:
       path: "/opt/mcpg/plugins/ip-allowlist-1.0.0.zip"
     signature:
-      sha256: "<the digest of ip-allowlist-1.0.0.zip>"
+      sha256: "<the SHA-256 of plugin.so in ip-allowlist-1.0.0.zip>"
   - id: dev.mcpg.identity.oidc
     class: identity_provider
     source:
       path: "/opt/mcpg/plugins/identity-oidc-1.2.3.zip"
     signature:
-      sha256: "<the digest of identity-oidc-1.2.3.zip>"
+      sha256: "<the SHA-256 of plugin.so in identity-oidc-1.2.3.zip>"
 ```
 
-The `signature.sha256` is optional but recommended — even on a sealed network, defence in depth catches a corrupted file before it loads. (Use the canonical snake_case `PluginClass` names: `tool_gate`, `identity_provider`, `audit_sink`, `transform`, `backend`, … — the legacy `identity` / `toolGate` forms are rejected at boot.)
+The `signature.sha256` is optional but recommended — even on a sealed network, defence in depth catches a corrupted file before it loads. It is the hash of the program in the archive, not of the archive:
+
+```bash
+unzip -p ip-allowlist-1.0.0.zip plugin.so | sha256sum
+```
+
+(Use the canonical snake_case `PluginClass` names: `tool_gate`, `identity_provider`, `audit_sink`, `transform`, `backend`, … — the legacy `identity` / `toolGate` forms are rejected at boot.)
 
 ## Filesystem layout (illustrative)
 

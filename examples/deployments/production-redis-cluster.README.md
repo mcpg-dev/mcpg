@@ -18,7 +18,7 @@ Like single-redis, the `plugins` list names every plugin the file uses: `dev.mcp
 |---|---|
 | `server.allowed_origins`, `server.tls` | Same as single-redis. |
 | `governance.access.oidc_oauth.providers`, the `dev.mcpg.identity.oidc` entry | Same as single-redis: your IdP's issuer and audience in both places. |
-| `plugins[*].source.oci` | The plugin releases that match the gateway you run, or your mirror of them. |
+| `plugins[*].source.oci` | The exact plugin versions that you tested with your gateway, or your mirror of them. `protocol-1` is the newest release. |
 | `cluster.url` | Multi-replica deploys need a TLS Redis endpoint with sufficient connection capacity. |
 | `governance.audit.sinks[0].config.path` | Host-mounted audit file each replica appends to. Forward it to your SIEM. |
 | `config.url` of the `dev.mcpg.observability.otlp` entry | Your OTel Collector's OTLP/gRPC endpoint (port 4317 by default). |

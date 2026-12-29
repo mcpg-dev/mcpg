@@ -16,7 +16,7 @@ Local development on a laptop. Pair with this when the goal is "get the gateway 
 ## What to change
 
 - **Bindings.** Replace either binding under `mcp.capabilities.tools` with whatever you're working on. The schema reference at the top of the YAML gives you autocomplete on every supported `backend.kind`.
-- **Plugins.** Adding a binding of a new `kind` means adding its artefact to `plugins[]` as well, and pinning the tag to the release you run. `mcpg plugin` lists what is available.
+- **Plugins.** Adding a binding of a new `kind` means adding its artefact to `plugins[]` as well, with the tag `protocol-1`, or with an exact version when you want to fix the bytes that run. `mcpg plugin` lists what is available.
 - **The http binding calls out.** It fetches `https://example.com/` — point it somewhere useful, or delete it if the machine has no egress.
 - **Working directory.** The audit sink writes `./mcpg-audit.log` by default; either `cd` to a scratch dir before launching or set the audit sink's `config.path` explicitly.
 - **Don't expose the loopback.** This template binds `127.0.0.1` — promoting to `0.0.0.0` without auth is a footgun. Use `production-single-redis.yaml` as the next step.

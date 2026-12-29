@@ -2016,7 +2016,7 @@ impl PluginCall<'_> {
             .unwrap_or(false);
         let mut content_text = reply_text.to_string();
         if reply.truncated {
-            content_text.push_str("\n[response truncated]");
+            content_text.push_str(mcpg_plugin_host::result_text::TRUNCATED_MARK);
         }
         ToolCallResult {
             content: vec![ToolContent::text(content_text)],
@@ -2186,7 +2186,7 @@ async fn execute_binding_plugin_streaming(
     let structured: Option<serde_json::Value> = serde_json::from_slice(&payload).ok();
     let mut content_text = reply_text.to_string();
     if reply.truncated {
-        content_text.push_str("\n[response truncated]");
+        content_text.push_str(mcpg_plugin_host::result_text::TRUNCATED_MARK);
     }
     // Match the buffered HTTP path's envelope-as-error semantics.
     // When a binding plugin returns a structured envelope with a
