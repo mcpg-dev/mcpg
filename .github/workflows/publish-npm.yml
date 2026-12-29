@@ -109,7 +109,9 @@ jobs:
     needs: test
     if: ${{ vars.OSS_NPM_PUBLISH == 'true' && !inputs.dry_run }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Longer than the script's waits for npm (90, 5 and 45 minutes), so the
+    # script reports what is missing instead of being cancelled.
+    timeout-minutes: 150
     # The trusted-publisher entries on npm name this environment.
     environment: release
     permissions:

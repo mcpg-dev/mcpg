@@ -20,6 +20,21 @@
 #                 commands.tsv (command, the version it must print)
 #   NPM_DIST_TAG  publish: dist-tag (default: the version's channel — `rc` for
 #                 0.1.0-rc.2, `latest` for 0.1.0)
+#   WAIT_SECONDS  publish: how long an uploaded package may take to become
+#                 installable (default 5400 for the platform packages, 2700
+#                 for the launcher)
+#   CACHE_SECONDS publish: the wait between the last platform package and the
+#                 launcher (default 300, the time that npm lets a copy of a
+#                 package list live)
+#
+# npm shows a package some time after the upload: most in 2 to 8 minutes, and
+# one of seven after 55 minutes on 2026-12-29, without a fault at npm. The
+# launcher names the platform packages as optional dependencies, so an install
+# in that time would leave out the binary without an error. `publish` uploads
+# the launcher only after every platform package installs from npm, and ends
+# red without it when the time is over. A later run continues from there.
+# Only an install with an empty cache is a proof: the package list of the
+# registry can name a version that `npm install` does not get for minutes yet.
 #
 # Auth: npm trusted publishing (GitHub OIDC). An OIDC credential covers
 # `npm publish` only, so every dist-tag a release needs rides on the publish
@@ -262,13 +277,62 @@ publish_one() { # <name> <version> <file>
   echo "[suite] published ${name}@${version} (dist-tag ${tag})"
 }
 
+installs() { # <name> <version> → 0 when a user without a login or a cache gets the package
+  local dir status=1
+  dir="$(mktemp -d)"
+  # --force: this machine is one platform, and the packages are for six.
+  if (cd "$dir" && npm install --prefix "$dir" --cache "$dir/cache" --userconfig "$dir/none" \
+        --force --ignore-scripts --no-save --no-package-lock --no-audit --no-fund \
+        --loglevel=error "$1@$2") </dev/null >/dev/null 2>&1 \
+     && [ -n "$(ls "$dir/node_modules/$1/bin" 2>/dev/null)" ]; then
+    status=0
+  fi
+  rm -rf "$dir"
+  return "$status"
+}
+
+wait_until_installable() { # <seconds> <version> <name>... — one time limit for all of them
+  local limit="$1" version="$2" name waiting; shift 2
+  local end=$((SECONDS + limit))
+  while :; do
+    waiting=()
+    for name in "$@"; do
+      if installs "$name" "$version"; then echo "[suite] ${name}@${version} installs from npm"; else waiting+=("$name"); fi
+    done
+    [ "${#waiting[@]}" -gt 0 ] || return 0
+    if [ "$SECONDS" -ge "$end" ]; then
+      echo "::error::not installable from npm after ${limit} s: ${waiting[*]/%/@${version}}"
+      return 1
+    fi
+    set -- "${waiting[@]}"
+    echo "[suite] npm does not serve yet: $*"
+    sleep "${WAIT_STEP:-30}"
+  done
+}
+
 publish_suite() {
-  local name version file count=0
+  local names name version file platforms=() launcher=()
   while IFS=$'\t' read -r name version file; do
-    publish_one "$name" "$version" "$file" </dev/null
-    count=$((count + 1))
+    [ "$name" = "$LAUNCHER" ] && { launcher=("$name" "$version" "$file"); continue; }
+    platforms+=("$name")
   done < "$PACKAGES"
-  [ "$count" -eq $(( ${#TRIPLES[@]} + 1 )) ] || { echo "::error::incomplete package set: ${count}"; exit 1; }
+  names="$(printf '%s\n' ${platforms[@]+"${platforms[@]}"} | sort -u | grep -c . || true)"
+  if [ "$names" -ne "${#TRIPLES[@]}" ] || [ "${#platforms[@]}" -ne "${#TRIPLES[@]}" ] || [ "${#launcher[@]}" -ne 3 ]; then
+    echo "::error::incomplete package set: ${names} of ${#TRIPLES[@]} platform packages, launcher: ${launcher[0]:-none}"
+    exit 1
+  fi
+
+  while IFS=$'\t' read -r name version file; do
+    [ "$name" = "$LAUNCHER" ] || publish_one "$name" "$version" "$file" </dev/null
+  done < "$PACKAGES"
+  if ! wait_until_installable "${WAIT_SECONDS:-5400}" "${launcher[1]}" "${platforms[@]}"; then
+    echo "::error::${LAUNCHER}@${launcher[1]} was NOT published. Run the failed job again when npm serves the platform packages; it skips what is out"
+    exit 1
+  fi
+  # Another user can still get a copy of a list from before the upload.
+  sleep "${CACHE_SECONDS:-300}"
+  publish_one "${launcher[@]}" </dev/null
+  wait_until_installable "${WAIT_SECONDS:-2700}" "${launcher[1]}" "$LAUNCHER" || exit 1
 }
 
 case "${1:-}" in
