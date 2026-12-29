@@ -7,7 +7,7 @@
 // siblings by PATH (and `mcpg --control-plane` supervises
 // mcpg-control-plane), and the platform package's bin directory is on the
 // child's PATH.
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import path from "node:path";
 import fs from "node:fs";
@@ -88,7 +88,7 @@ export function run(command) {
     fail(`${exe} missing from ${pkg} — corrupt install; reinstall.`);
   }
 
-  const child = spawnSync(binPath, process.argv.slice(2), {
+  const child = spawn(binPath, process.argv.slice(2), {
     stdio: "inherit",
     // The dispatcher resolves `mcpg <x>` to a sibling mcpg-<x> on PATH; make
     // sure the platform package's bin dir wins even outside npm-run contexts.
@@ -97,8 +97,21 @@ export function run(command) {
       PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
     },
   });
-  if (child.error) {
-    fail(`failed to exec ${binPath}: ${child.error.message}`);
+  child.on("error", (error) => fail(`failed to exec ${binPath}: ${error.message}`));
+
+  // A supervisor knows only the launcher, so the launcher hands its signals on
+  // and stays until the binary ends. On Windows a kill is never a request, and
+  // the console gives Ctrl-C to both processes itself.
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+  for (const signal of signals) {
+    process.on(signal, () => {
+      if (process.platform !== "win32") child.kill(signal);
+    });
   }
-  process.exit(child.status ?? 1);
+  child.on("exit", (code, signal) => {
+    if (signal === null) process.exit(code);
+    // Ends the launcher in the same way, so that the caller sees the signal.
+    for (const name of signals) process.removeAllListeners(name);
+    process.kill(process.pid, signal);
+  });
 }
