@@ -1054,7 +1054,7 @@ fn a_final_output_with_a_verbatim_result_is_that_result() {
 }
 
 #[test]
-fn a_backend_step_error_result_is_the_pipeline_result() {
+fn an_error_result_that_a_step_writes_itself_is_the_pipeline_result() {
     let own = ToolCallResult {
         content: vec![ToolContent::text("version conflict")],
         structured_content: Some(serde_json::json!({"error": "version_conflict", "current": 7})),
@@ -1073,17 +1073,170 @@ fn a_backend_step_error_result_is_the_pipeline_result() {
     }
 }
 
+/// The envelope of the http backend for the step `call` of `pipe`, with
+/// `sent` at each place that shows the request.
+fn http_step_envelope(status: Value, body: Value, error: Value) -> Value {
+    serde_json::json!({
+        "toolName": "sample.tool",
+        "profile": "pipe._step_.call",
+        "url": "http://inner/sent",
+        "request": {"body": {"key": "sent"}},
+        "requestKind": "http.post_json",
+        "requestArguments": {"key": "sent"},
+        "requestBody": {"key": "sent"},
+        "requestQuery": {"key": "sent"},
+        "requestHeaders": {"x-key": "sent"},
+        "timeoutMs": 1500,
+        "statusCode": status,
+        "body": body,
+        "responseJson": null,
+        "response": {"statusCode": status, "body": body},
+        "downstreamError": error,
+        "downstreamErrors": [error],
+        "error": "sent",
+    })
+}
+
+fn failed_step(envelope: Value) -> ToolCallResult {
+    let result = ToolCallResult {
+        content: vec![ToolContent::text(envelope.to_string())],
+        structured_content: Some(envelope),
+        is_error: true,
+        meta: Some(serde_json::json!({"audit": {"backend_kind": "http"}})),
+    };
+    super::stopped_result(
+        "pipe",
+        "call",
+        1,
+        3,
+        super::StepOutcome::from_tool_result(result),
+    )
+}
+
+#[test]
+fn a_failed_backend_step_shows_what_was_answered_and_not_what_was_sent() {
+    let error = serde_json::json!({
+        "kind": "unexpected_status_code",
+        "code": "mcpg.downstream_http.unexpected_status_code",
+        "message": "sent",
+        "details": {"expectedStatusCodes": "sent"},
+        "retryable": false,
+    });
+    let result = failed_step(http_step_envelope(
+        422.into(),
+        "name is too long".into(),
+        error,
+    ));
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.structured_content,
+        Some(serde_json::json!({
+            "pipeline": "pipe",
+            "failed_step": "call",
+            "error": "Step 2 of 3 failed: unexpected_status_code.",
+            "kind": "unexpected_status_code",
+            "code": "mcpg.downstream_http.unexpected_status_code",
+            "retryable": false,
+            "completed_steps": 1,
+            "total_steps": 3,
+            "statusCode": 422,
+            "body": "name is too long",
+            "response": {"statusCode": 422, "body": "name is too long"},
+        }))
+    );
+    assert_eq!(result.meta.unwrap()["audit"]["backend_kind"], "http");
+    match &result.content[..] {
+        [ToolContent::Text { text, .. }] => assert_eq!(
+            text,
+            "Step 2 of 3 failed: unexpected_status_code.\n\
+             The service answered with status 422.\nname is too long"
+        ),
+        other => panic!("one text expected, got: {other:?}"),
+    }
+}
+
+#[test]
+fn a_failed_backend_step_without_an_answer_is_one_sentence() {
+    let error = serde_json::json!({
+        "kind": "transport_error",
+        "message": "sent",
+        "retryable": true,
+    });
+    let mut envelope = http_step_envelope(Value::Null, Value::Null, error);
+    envelope["response"] = Value::Null;
+    let result = failed_step(envelope);
+
+    let sentence = "Step 2 of 3 failed: transport_error. The cause can be temporary.";
+    assert_eq!(
+        result.structured_content,
+        Some(serde_json::json!({
+            "pipeline": "pipe",
+            "failed_step": "call",
+            "error": sentence,
+            "kind": "transport_error",
+            "retryable": true,
+            "completed_steps": 1,
+            "total_steps": 3,
+        }))
+    );
+    match &result.content[..] {
+        [ToolContent::Text { text, .. }] => assert_eq!(text, sentence),
+        other => panic!("one text expected, got: {other:?}"),
+    }
+}
+
+#[test]
+fn a_completed_pipeline_shows_no_request_of_a_step() {
+    let mut envelope = http_step_envelope(200.into(), "ok".into(), Value::Null);
+    envelope["error"] = Value::Null;
+    let expected = serde_json::json!({
+        "toolName": "sample.tool",
+        "timeoutMs": 1500,
+        "statusCode": 200,
+        "body": "ok",
+        "responseJson": null,
+        "response": {"statusCode": 200, "body": "ok"},
+        "downstreamError": null,
+        "downstreamErrors": [null],
+        "error": null,
+    });
+
+    let result = super::completed_result("pipe", envelope.clone());
+    assert_eq!(result.structured_content, Some(expected.clone()));
+    match &result.content[..] {
+        [ToolContent::Text { text, .. }] => {
+            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), expected);
+        }
+        other => panic!("one text expected, got: {other:?}"),
+    }
+
+    // A last transform that hands the output of a step on.
+    let handed_on = serde_json::json!({"steps": [{"first": envelope}]});
+    assert_eq!(
+        super::completed_result("pipe", handed_on).structured_content,
+        Some(serde_json::json!({"steps": [{"first": expected}]}))
+    );
+
+    // Fields with the same names that are no step's envelope.
+    let own = serde_json::json!({"url": "https://a", "request": 1, "profile": "gold"});
+    assert_eq!(
+        super::completed_result("pipe", own.clone()).structured_content,
+        Some(own)
+    );
+}
+
 #[test]
 fn both_paths_complete_with_the_same_result() {
     // The synchronous executor and the suspending one end through the same
     // function, so a completed pipeline has one shape.
     let object = serde_json::json!({"items": [1, 2]});
     assert_eq!(
-        super::completed_result(object.clone()).structured_content,
+        super::completed_result("pipe", object.clone()).structured_content,
         Some(object)
     );
     assert_eq!(
-        super::completed_result(serde_json::json!([1, 2])).structured_content,
+        super::completed_result("pipe", serde_json::json!([1, 2])).structured_content,
         None
     );
 }
@@ -1205,6 +1358,40 @@ fn pipeline_cel_evaluator_resolves_json_path() {
     let result2 =
         super::evaluate_pipeline_cel_transform("steps.s1.output.data", &expr_ctx).unwrap();
     assert_eq!(result2, "hello");
+}
+
+#[test]
+fn a_failed_pipeline_expression_does_not_quote_its_source() {
+    let expr_ctx = super::super::expr::ExprContext {
+        arguments: serde_json::json!({"n": 1}),
+        tool_name: "t".to_owned(),
+        steps: Some(serde_json::json!({"first": {"output": 1}})),
+        ..Default::default()
+    };
+    for (source, want) in [
+        (
+            "'in-the-source' + arguments.who",
+            "the argument 'who' is missing",
+        ),
+        (
+            "'in-the-source' + arguments.n",
+            "it does not accept the type of an argument or another value",
+        ),
+        ("'in-the-source' + ", "it is not a valid expression"),
+        (
+            "steps['in-the-source'].output",
+            "a value that it reads is missing",
+        ),
+    ] {
+        let err = super::evaluate_pipeline_cel_transform(source, &expr_ctx).unwrap_err();
+        assert_eq!(err, want, "{source}");
+        let err = super::evaluate_pipeline_cel_bool(source, &expr_ctx).unwrap_err();
+        assert_eq!(err, want, "{source}");
+    }
+    assert_eq!(
+        super::evaluate_pipeline_cel_bool("'in-the-source'", &expr_ctx).unwrap_err(),
+        "its result is not a boolean"
+    );
 }
 
 #[test]

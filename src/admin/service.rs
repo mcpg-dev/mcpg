@@ -578,7 +578,10 @@ impl AdminService {
 
         let (success, err_msg) = match &outcome {
             Ok(()) => (true, None),
-            Err(e) => (false, Some(e.to_string())),
+            Err(e) => {
+                tracing::warn!("config reload over the admin API failed: {e}");
+                (false, Some(e.to_string()))
+            }
         };
         let next_sha_owned: Option<String> = if success {
             Some(self.app_state.config.load().canonical_sha256())
@@ -590,7 +593,6 @@ impl AdminService {
         let event = mcpg_plugin_host::audit_events::config_reloaded_event(
             "admin_api",
             success,
-            err_msg.as_deref(),
             Some(prev_sha.as_str()),
             next_sha_owned.as_deref(),
         );

@@ -64,6 +64,49 @@ Each `steps` entry:
 }
 ```
 
+## What the Caller Gets
+
+**Every step ran.** The caller gets the output of the last step. A later step
+reads all of an earlier step's output, but the caller does not: where the
+result holds the envelope of a backend step, the fields that describe the
+request are taken out. These are `url`, `endpoint`, `profile`, `command`,
+`operation`, `service`, `method`, `soapAction` and every field that starts with
+`request`. The answer of the backend stays. This is also so when a last
+`transform` hands on `steps.<id>.output`.
+
+**A backend step failed.** The result has `isError: true`:
+
+```json
+{
+  "pipeline": "orders.create",
+  "failed_step": "reserve",
+  "error": "Step 2 of 3 failed: unexpected_status_code.",
+  "kind": "unexpected_status_code",
+  "code": "mcpg.downstream_http.unexpected_status_code",
+  "retryable": false,
+  "completed_steps": 1,
+  "total_steps": 3,
+  "statusCode": 422,
+  "body": "{\"error\":\"name is too long\"}",
+  "response": { "statusCode": 422, "json": { "error": "name is too long" } }
+}
+```
+
+`statusCode`, `body`, `response` and `responseJson` are there when the backend
+answered. The text of the result is the sentence of `error`, then the status and
+the body. What the step sent is not in the result. The log has a WARN line with
+the step and the `code`; at level debug, a second line has the message of the
+backend.
+
+**An expression failed.** The text names the field and one of these reasons: an
+argument is missing (with its name, when the expression reads it as
+`arguments.<name>`), another value is missing, a type is not accepted, or there
+is no result. It does not quote the expression or a value. The log has a WARN
+line with the same reason, the pipeline and the step.
+
+**A step wrote the result itself.** An output with `__mcpg_verbatim_result` is
+the result as it is.
+
 ## Step Kinds (15)
 
 `PipelineStepConfig` defines **15 step kinds**, each a flat object keyed by

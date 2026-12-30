@@ -20,7 +20,8 @@ pub struct SecretRef {
     /// secret-provider URI (`vault://...`, `aws-sm://...`, etc).
     pub kind: SecretRefKind,
     /// For [`SecretRefKind::EnvVar`]: the variable name. For
-    /// [`SecretRefKind::SecretUri`]: the full URI string.
+    /// [`SecretRefKind::SecretUri`]: the full URI when its scheme belongs to a
+    /// secret provider, else `<scheme>://[withheld]`.
     pub name: String,
     /// Dotted/bracketed path to the field that contained the ref
     /// (e.g. `bindings[0].headers.Authorization`,
@@ -67,13 +68,19 @@ const NON_SECRET_SCHEMES: &[&str] = &[
     "sqlite",
 ];
 
+/// Schemes of the secret providers and credential references that ship with
+/// the gateway. A URI of one of them names the place of a secret, not the
+/// secret. Any other URI can be an address with a password or a key in it.
+const OWN_SECRET_SCHEMES: &[&str] = &["cred", "env", "file", "vault"];
+
 /// Walk `config` (serialised as JSON) and surface every secret ref
 /// it contains. Output is sorted + deduplicated, so two structurally
-/// equivalent configs produce the same list.
-pub fn scan_app_config(config: &crate::config::AppConfig) -> Vec<SecretRef> {
+/// equivalent configs produce the same list. `providers` has the schemes of
+/// the loaded secret providers.
+pub fn scan_app_config(config: &crate::config::AppConfig, providers: &[String]) -> Vec<SecretRef> {
     let value = serde_json::to_value(config).expect("AppConfig serialises");
     let mut acc = Vec::new();
-    scan_value(&value, "", &mut acc);
+    scan_value(&value, "", providers, &mut acc);
     acc.sort();
     acc.dedup();
     acc
@@ -82,13 +89,18 @@ pub fn scan_app_config(config: &crate::config::AppConfig) -> Vec<SecretRef> {
 /// Recursive walker — public so the secrets binary can scan a raw
 /// `Value` (e.g. multi-file YAML merged outside the gateway boot
 /// path). Keeps the binary independent of `AppConfig`'s typed shape.
-pub fn scan_value(value: &serde_json::Value, path: &str, acc: &mut Vec<SecretRef>) {
+pub fn scan_value(
+    value: &serde_json::Value,
+    path: &str,
+    providers: &[String],
+    acc: &mut Vec<SecretRef>,
+) {
     match value {
-        serde_json::Value::String(s) => scan_string(s, path, acc),
+        serde_json::Value::String(s) => scan_string(s, path, providers, acc),
         serde_json::Value::Array(items) => {
             for (i, v) in items.iter().enumerate() {
                 let child_path = format!("{path}[{i}]");
-                scan_value(v, &child_path, acc);
+                scan_value(v, &child_path, providers, acc);
             }
         }
         serde_json::Value::Object(map) => {
@@ -98,7 +110,7 @@ pub fn scan_value(value: &serde_json::Value, path: &str, acc: &mut Vec<SecretRef
                 } else {
                     format!("{path}.{k}")
                 };
-                scan_value(v, &child_path, acc);
+                scan_value(v, &child_path, providers, acc);
             }
         }
         _ => {}
@@ -110,8 +122,9 @@ pub fn scan_value(value: &serde_json::Value, path: &str, acc: &mut Vec<SecretRef
 ///   appear inline inside larger templates: `"Bearer ${env.X}"`).
 /// - When the entire string is a `<scheme>://...` URI with a scheme
 ///   that isn't a well-known transport / DB driver, the URI is
-///   surfaced as a `SecretUri` candidate.
-fn scan_string(s: &str, path: &str, acc: &mut Vec<SecretRef>) {
+///   surfaced as a `SecretUri` candidate: in full for a secret
+///   provider, else with its scheme only.
+fn scan_string(s: &str, path: &str, providers: &[String], acc: &mut Vec<SecretRef>) {
     // 1. Env refs — `${env.X}`; multiple per string allowed.
     for prefix in ["${env."] {
         let mut search_from = 0usize;
@@ -160,9 +173,15 @@ fn scan_string(s: &str, path: &str, acc: &mut Vec<SecretRef>) {
         let has_env = s.contains("${env.");
         let has_cred_token = s.contains("${cred://");
         if is_id && !is_known_transport && !has_env && !has_cred_token {
+            let is_provider =
+                OWN_SECRET_SCHEMES.contains(&scheme) || providers.iter().any(|p| p == scheme);
             acc.push(SecretRef {
                 kind: SecretRefKind::SecretUri,
-                name: s.to_owned(),
+                name: if is_provider {
+                    s.to_owned()
+                } else {
+                    format!("{scheme}://[withheld]")
+                },
                 field_path: path.to_owned(),
             });
         }
@@ -176,9 +195,31 @@ mod tests {
 
     fn scan(value: serde_json::Value) -> Vec<SecretRef> {
         let mut acc = Vec::new();
-        scan_value(&value, "", &mut acc);
+        scan_value(&value, "", &["loaded-sm".to_owned()], &mut acc);
         acc.sort();
         acc
+    }
+
+    #[test]
+    fn only_a_reference_of_a_secret_provider_is_shown_in_full() {
+        for (value, name) in [
+            (
+                "amqp://user:in-the-address@mq:5672/%2f",
+                "amqp://[withheld]",
+            ),
+            (
+                "unknown://host/x?key=in-the-address",
+                "unknown://[withheld]",
+            ),
+            ("vault://secret/db#password", "vault://secret/db#password"),
+            ("env://DB_PASSWORD", "env://DB_PASSWORD"),
+            ("loaded-sm://prod/db", "loaded-sm://prod/db"),
+        ] {
+            let refs = scan(json!({ "a": { "b": value } }));
+            assert_eq!(refs.len(), 1, "{value}");
+            assert_eq!(refs[0].name, name);
+            assert_eq!(refs[0].field_path, "a.b");
+        }
     }
 
     #[test]
@@ -256,7 +297,7 @@ mod tests {
     #[test]
     fn scan_app_config_default_returns_empty() {
         let cfg = crate::config::AppConfig::default();
-        let refs = scan_app_config(&cfg);
+        let refs = scan_app_config(&cfg, &[]);
         assert!(
             refs.is_empty(),
             "default config should have no secret refs: {refs:?}"

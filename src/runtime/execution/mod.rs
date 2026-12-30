@@ -13,9 +13,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use mcpg_plugin_backend_net_core::shown::{REDACTED, shown_url};
 use serde::Serialize;
 use serde_json::Value;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::pipeline_store::{
     PendingServerRequest, PipelineExecutionState, PipelineStore, StepResult,
@@ -376,7 +377,7 @@ fn resolve_field(
         return Ok(value.to_owned());
     }
     let dv = super::expr::DynamicValue::parse(value)
-        .map_err(|e| format!("{}: failed to parse expression: {}", field_name, e))?;
+        .map_err(|_| format!("{field_name}: it is not a valid expression"))?;
     dv.resolve(expr_ctx)
         .map_err(|e| format!("{}: expression evaluation failed: {}", field_name, e))
 }
@@ -2952,7 +2953,7 @@ impl DebugToolExecutor {
                         "toolName": request.tool_name,
                         "profile": profile_name,
                         "command": command_tool.command,
-                        "args": command_tool.args,
+                        "args": vec![REDACTED; command_tool.args.len()],
                         "timeoutMs": command_tool.timeout_ms,
                         "maxOutputBytes": command_tool.max_output_bytes,
                         "durationMs": result.duration_ms,
@@ -2991,7 +2992,7 @@ impl DebugToolExecutor {
                         "toolName": request.tool_name,
                         "profile": profile_name,
                         "command": command_tool.command,
-                        "args": command_tool.args,
+                        "args": vec![REDACTED; command_tool.args.len()],
                         "timeoutMs": command_tool.timeout_ms,
                         "maxOutputBytes": command_tool.max_output_bytes,
                         "error": error.to_string(),
@@ -3042,7 +3043,7 @@ impl DebugToolExecutor {
                     structured_content: Some(serde_json::json!({
                         "toolName": request.tool_name,
                         "profile": profile_name,
-                        "url": mcpg_plugin_protocol::redact::redact_url_for_display(&network_tool.url),
+                        "url": shown_url(&network_tool.url),
                         "timeoutMs": network_tool.timeout_ms,
                         "maxResponseBytes": network_tool.max_response_bytes,
                         "expectedStatusCodes": network_tool.expected_status_codes,
@@ -3067,7 +3068,7 @@ impl DebugToolExecutor {
                     tool_name = %request.tool_name,
                     backend_kind = backend_kind(&request.tool_name),
                     profile = %profile_name,
-                    url = %network_tool.url,
+                    url = %shown_url(&network_tool.url),
                     timeout_ms = network_tool.timeout_ms,
                     max_response_bytes = network_tool.max_response_bytes,
                     downstream_error_kind = %downstream_error.kind,
@@ -3083,7 +3084,7 @@ impl DebugToolExecutor {
                     structured_content: Some(serde_json::json!({
                         "toolName": request.tool_name,
                         "profile": profile_name,
-                        "url": mcpg_plugin_protocol::redact::redact_url_for_display(&network_tool.url),
+                        "url": shown_url(&network_tool.url),
                         "timeoutMs": network_tool.timeout_ms,
                         "maxResponseBytes": network_tool.max_response_bytes,
                         "expectedStatusCodes": network_tool.expected_status_codes,
@@ -3248,7 +3249,7 @@ impl DebugToolExecutor {
                     tool_name = %request.tool_name,
                     backend_kind = backend_kind(&request.tool_name),
                     profile = %profile_name,
-                    url = %network_tool.url,
+                    url = %shown_url(&network_tool.url),
                     timeout_ms = network_tool.timeout_ms,
                     max_response_bytes = network_tool.max_response_bytes,
                     request_kind = call_mode.request_kind(),
@@ -3653,7 +3654,7 @@ fn log_network_probe_outcome(
             tool_name = %request.tool_name,
             backend_kind = backend_kind(&request.tool_name),
             profile = %profile_name,
-            url = %network_tool.url,
+            url = %shown_url(&network_tool.url),
             timeout_ms = network_tool.timeout_ms,
             max_response_bytes = network_tool.max_response_bytes,
             duration_ms = response.duration_ms,
@@ -3675,7 +3676,7 @@ fn log_network_probe_outcome(
             tool_name = %request.tool_name,
             backend_kind = backend_kind(&request.tool_name),
             profile = %profile_name,
-            url = %network_tool.url,
+            url = %shown_url(&network_tool.url),
             timeout_ms = network_tool.timeout_ms,
             max_response_bytes = network_tool.max_response_bytes,
             duration_ms = response.duration_ms,
@@ -3701,7 +3702,7 @@ fn log_http_call_outcome(
             tool_name = %request.tool_name,
             backend_kind = backend_kind(&request.tool_name),
             profile = %profile_name,
-            url = %network_tool.url,
+            url = %shown_url(&network_tool.url),
             request_kind = call_mode.request_kind(),
             timeout_ms = network_tool.timeout_ms,
             max_response_bytes = network_tool.max_response_bytes,
@@ -3726,7 +3727,7 @@ fn log_http_call_outcome(
             tool_name = %request.tool_name,
             backend_kind = backend_kind(&request.tool_name),
             profile = %profile_name,
-            url = %network_tool.url,
+            url = %shown_url(&network_tool.url),
             request_kind = call_mode.request_kind(),
             timeout_ms = network_tool.timeout_ms,
             max_response_bytes = network_tool.max_response_bytes,

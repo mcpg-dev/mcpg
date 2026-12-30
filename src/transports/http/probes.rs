@@ -48,7 +48,7 @@ pub(crate) async fn health_handler(
     runtime.record_request_received(&request_context, "health");
 
     let bindings = if query.get("detail").map(|v| v.as_str()) == Some("bindings") {
-        let health_map = runtime.backend_health();
+        let health_map = runtime.backend_health().map();
         let mut map = std::collections::BTreeMap::new();
         for entry in health_map.iter() {
             map.insert(entry.key().clone(), entry.value().clone());

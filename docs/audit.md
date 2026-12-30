@@ -65,7 +65,7 @@ frameworks:
 
 | Framework | Clause | What MCPG covers |
 |-----------|--------|------------------|
-| **SOC2** | CC6.1 / CC6.6 | every authorization decision (`mcpg.tool.call.{allowed,denied,challenged}`, `mcpg.resource.read.{success,denied}`, `mcpg.tool.call.access_denied`) |
+| **SOC2** | CC6.1 / CC6.6 | every authorization decision, except a refusal by OPA, Cedar or Casbin (`mcpg.tool.call.{allowed,denied,challenged}`, `mcpg.resource.read.{success,denied}`, `mcpg.tool.call.access_denied`) |
 | **SOC2 Type II** | transaction integrity | pipeline lifecycle (`mcpg.pipeline.{started,completed,failed}`) |
 | **HIPAA** | 164.312(b) | every access attempt to identifiable resources (resource read, prompt get, tool call) |
 | **PCI-DSS** | 10.2.1 / 10.2.2 / 10.2.5 | every charge / capture / refund / void / authorize / dispute (`mcpg.payment.{charged,failed}`) with `receipt_id`, `amount`, `currency`, `merchant_id` |
@@ -231,6 +231,9 @@ values the builder can produce.
 plugin in evaluation order, so auditors can replay the entire gate
 chain per call.
 
+A call that OPA, Cedar or Casbin refuses is in the log, but not in the audit
+file. A call that they allow has its records.
+
 ### Resources & prompts & catalog
 
 | Action | Trigger | Resource | Outcomes |
@@ -375,6 +378,16 @@ SLA breach categories.
 
 Secret events carry the `secret_ref` — the *location* of the secret,
 not its value. Plaintext never hits the audit lane.
+
+A failed credential or secret event has the kind of the error (`backend`,
+`not_authorized`, …) and not the text of the plugin, which can hold an address.
+The text is in the log: a credential failure has the same `request_id` there.
+A failed `mcpg.config.reloaded` has a fixed `error` for the same reason: the text
+of the error can quote a setting, and it is in the log.
+
+`mcpg.config.secrets_resolved`, at each start, lists the references of the
+config. One of a secret provider is in full. Any other address reads
+`<scheme>://[withheld]`; `field_path` names its place.
 
 ### Admin & lifecycle
 

@@ -788,11 +788,9 @@ async fn build_with(
 
     let runtime_arc = Arc::new(ArcSwap::from_pointee(runtime));
 
-    // Wire the cluster_metering audit emitter and spawn the
-    // centralized watch_peers subscriber so member
-    // join/leave/health_changed and leader-acquire events land on
-    // the audit lane. Single subscriber → no fan-out duplicates.
-    spawn_cluster_audit_taps(&runtime_arc.load());
+    // The events of the cluster members come with the cluster listeners,
+    // which start when the gateway serves.
+    wire_cluster_audit(&runtime_arc.load());
 
     // Populate the bridge `target_prefix → plugin_id` map from the
     // now-registered manifests + build per-plugin signal filters from

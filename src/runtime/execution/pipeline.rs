@@ -159,6 +159,7 @@ impl ExecutionDispatcher {
                     ) {
                         Ok(message) => message,
                         Err(e) => {
+                            warn!(pipeline = %profile, step_id = %step_id, field = "message", error = %e, "an expression of the configuration failed");
                             return PipelineOutcome::Complete(ToolCallResult {
                                 content: vec![ToolContent::text(format!(
                                     "elicitation step '{step_id}' message could not be rendered: {e}"
@@ -401,6 +402,7 @@ impl ExecutionDispatcher {
             let step_input = match resolve_step_input(&step, &pipeline_expr_ctx) {
                 Ok(input) => input,
                 Err(err_msg) => {
+                    warn!(pipeline = %profile, step_id = %step_id, field = "input_transform", error = %err_msg, "an expression of the configuration failed");
                     return PipelineOutcome::Complete(ToolCallResult {
                         content: vec![ToolContent::text(format!(
                             "step '{}' input_transform failed: {}",
@@ -572,6 +574,7 @@ impl ExecutionDispatcher {
                         error = %stop.reason(),
                         "pipeline step failed"
                     );
+                    stop.log_detail(profile, &step_id);
                     return PipelineOutcome::Complete(stopped_result(
                         profile,
                         &step_id,
@@ -609,7 +612,7 @@ impl ExecutionDispatcher {
         )
         .increment(1);
 
-        PipelineOutcome::Complete(completed_result(last_step_output))
+        PipelineOutcome::Complete(completed_result(profile, last_step_output))
     }
 
     #[tracing::instrument(skip(self, request, _execution_context), fields(pipeline = %profile))]
@@ -684,6 +687,7 @@ impl ExecutionDispatcher {
             let step_input = match resolve_step_input(step, &pipeline_expr_ctx) {
                 Ok(input) => input,
                 Err(err_msg) => {
+                    warn!(pipeline = %profile, step_id = %step_id, field = "input_transform", error = %err_msg, "an expression of the configuration failed");
                     return ToolCallResult {
                         content: vec![ToolContent::text(format!(
                             "pipeline '{}' step '{}' input_transform failed: {}",
@@ -858,6 +862,7 @@ impl ExecutionDispatcher {
                         error = %stop.reason(),
                         "pipeline step failed"
                     );
+                    stop.log_detail(profile, &step_id);
                     return stopped_result(profile, &step_id, i, step_count, stop);
                 }
                 stop @ StepOutcome::GateAbort(_) => {
@@ -881,7 +886,7 @@ impl ExecutionDispatcher {
             "pipeline completed"
         );
 
-        completed_result(last_step_output)
+        completed_result(profile, last_step_output)
     }
 }
 
@@ -894,8 +899,8 @@ pub(super) enum StepOutcome {
     /// Step failed (bad transform, missing binding, etc.); the whole
     /// pipeline ends as an `is_error` result.
     Error(String),
-    /// A backend step answered with an error result of its own; the
-    /// pipeline ends with that result.
+    /// A backend step answered with an error result; [`stopped_result`]
+    /// decides what of it the caller sees.
     Failed(ToolCallResult),
     /// A CEL gate step evaluated to `false`. Distinct from `Error`
     /// because it's an intentional, operator-defined stop rather than
@@ -904,17 +909,108 @@ pub(super) enum StepOutcome {
     GateAbort(String),
 }
 
+/// The fields of a backend's envelope that hold what the backend answered.
+const ANSWER_FIELDS: [&str; 8] = [
+    "statusCode",
+    "response",
+    "responseJson",
+    "responseContentType",
+    "body",
+    "bodyTruncated",
+    "fault",
+    "truncated",
+];
+
+/// The fields of a backend's envelope, beside those that start with
+/// `request`, that hold what the gateway sent and where.
+const SENT_FIELDS: [&str; 8] = [
+    "url",
+    "endpoint",
+    "profile",
+    "command",
+    "operation",
+    "service",
+    "method",
+    "soapAction",
+];
+
+/// The error a backend's envelope reports, when `result` is an envelope and
+/// not a result that the step's author wrote.
+fn envelope_error(result: &ToolCallResult) -> Option<&serde_json::Map<String, Value>> {
+    result
+        .structured_content
+        .as_ref()?
+        .get("downstreamError")?
+        .as_object()
+}
+
+/// `value` without what the pipeline's own backend steps sent. The request of
+/// a step comes from the operator's templates; the caller sees the answer.
+fn without_step_requests(pipeline: &str, value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            let is_step_envelope = fields
+                .get("profile")
+                .and_then(Value::as_str)
+                .and_then(|profile| profile.strip_prefix(pipeline))
+                .is_some_and(|rest| rest.starts_with("._step_."));
+            if is_step_envelope {
+                fields.retain(|name, _| {
+                    !name.starts_with("request") && !SENT_FIELDS.contains(&name.as_str())
+                });
+            }
+            for field in fields.values_mut() {
+                without_step_requests(pipeline, field);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                without_step_requests(pipeline, item);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl StepOutcome {
-    /// The text a stopping outcome is logged with.
+    /// The text a stopping outcome is logged with. An envelope gives the
+    /// class of its error only: its text holds the whole request.
     fn reason(&self) -> String {
         match self {
             Self::Error(reason) | Self::GateAbort(reason) => reason.clone(),
-            Self::Failed(result) => match result.content.first() {
-                Some(ToolContent::Text { text, .. }) => text.clone(),
-                Some(_) => "an error result with non-text content".to_owned(),
-                None => "an error result with no content".to_owned(),
-            },
+            Self::Failed(result) => {
+                if let Some(error) = envelope_error(result) {
+                    return error
+                        .get("code")
+                        .or_else(|| error.get("kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("error")
+                        .to_owned();
+                }
+                match result.content.first() {
+                    Some(ToolContent::Text { text, .. }) => text.clone(),
+                    Some(_) => "an error result with non-text content".to_owned(),
+                    None => "an error result with no content".to_owned(),
+                }
+            }
             Self::Success(_) => String::new(),
+        }
+    }
+
+    /// The backend's own words about a failed step, for the operator's log at
+    /// level debug.
+    fn log_detail(&self, pipeline: &str, step_id: &str) {
+        if let Self::Failed(result) = self
+            && let Some(error) = envelope_error(result)
+        {
+            let message = error.get("message").and_then(Value::as_str);
+            debug!(
+                %pipeline,
+                %step_id,
+                error = message,
+                details = error.get("details").map(tracing::field::display),
+                "what the backend of the failed pipeline step reported"
+            );
         }
     }
 
@@ -939,13 +1035,15 @@ impl StepOutcome {
 /// A pipeline's result once every step ran, on the synchronous and the
 /// suspending path alike: the last step's output. An output carrying
 /// `__mcpg_verbatim_result` is that `CallToolResult` as-is (the convention
-/// backend bindings honour), so the last step can set `isError` itself.
-pub(super) fn completed_result(output: Value) -> ToolCallResult {
+/// backend bindings honour), so the last step can set `isError` itself. Of a
+/// backend step's envelope the caller gets the answer and not the request.
+pub(super) fn completed_result(profile: &str, mut output: Value) -> ToolCallResult {
     if let Some(verbatim) = output.get(super::VERBATIM_RESULT_KEY)
         && let Ok(result) = serde_json::from_value::<ToolCallResult>(verbatim.clone())
     {
         return result;
     }
+    without_step_requests(profile, &mut output);
     let text = match &output {
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_owned()),
@@ -959,8 +1057,74 @@ pub(super) fn completed_result(output: Value) -> ToolCallResult {
     }
 }
 
-/// A pipeline's result when a step ends it: a backend step's own error
-/// result as-is, else the reason with where the pipeline stopped. A
+/// The result for a pipeline whose backend step failed: the class of the
+/// error, where the pipeline stopped, and what the backend answered, if it
+/// answered. Never what the step sent.
+fn failed_step_result(
+    profile: &str,
+    step_id: &str,
+    completed_steps: usize,
+    total_steps: usize,
+    result: ToolCallResult,
+) -> ToolCallResult {
+    let Some(error) = envelope_error(&result) else {
+        return ToolCallResult {
+            is_error: true,
+            ..result
+        };
+    };
+    let kind = error.get("kind").and_then(Value::as_str).unwrap_or("error");
+    let retryable = error
+        .get("retryable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut sentence = format!(
+        "Step {} of {total_steps} failed: {kind}.",
+        completed_steps + 1
+    );
+    if retryable {
+        sentence.push_str(" The cause can be temporary.");
+    }
+
+    let mut structured = serde_json::Map::new();
+    structured.insert("pipeline".to_owned(), profile.into());
+    structured.insert("failed_step".to_owned(), step_id.into());
+    structured.insert("error".to_owned(), sentence.as_str().into());
+    structured.insert("kind".to_owned(), kind.into());
+    if let Some(code) = error.get("code") {
+        structured.insert("code".to_owned(), code.clone());
+    }
+    structured.insert("retryable".to_owned(), retryable.into());
+    structured.insert("completed_steps".to_owned(), completed_steps.into());
+    structured.insert("total_steps".to_owned(), total_steps.into());
+
+    let envelope = result.structured_content.as_ref();
+    let answer = |name: &str| envelope?.get(name).filter(|field| !field.is_null());
+    for name in ANSWER_FIELDS {
+        if let Some(field) = answer(name) {
+            structured.insert(name.to_owned(), field.clone());
+        }
+    }
+    let status = answer("statusCode").or_else(|| answer("response")?.get("statusCode"));
+    if let Some(status) = status {
+        sentence.push_str(&format!("\nThe service answered with status {status}."));
+    }
+    match answer("body").or_else(|| answer("response")) {
+        Some(Value::String(body)) => sentence.push_str(&format!("\n{body}")),
+        Some(body) => sentence.push_str(&format!("\n{body}")),
+        None => {}
+    }
+
+    ToolCallResult {
+        content: vec![ToolContent::text(sentence)],
+        structured_content: Some(Value::Object(structured)),
+        is_error: true,
+        meta: result.meta,
+    }
+}
+
+/// A pipeline's result when a step ends it: for a backend step
+/// [`failed_step_result`], else the reason with where the pipeline stopped. A
 /// `Success` is a completed result.
 pub(super) fn stopped_result(
     profile: &str,
@@ -970,9 +1134,8 @@ pub(super) fn stopped_result(
     outcome: StepOutcome,
 ) -> ToolCallResult {
     let (text, structured) = match outcome {
-        StepOutcome::Failed(mut result) => {
-            result.is_error = true;
-            return result;
+        StepOutcome::Failed(result) => {
+            return failed_step_result(profile, step_id, completed_steps, total_steps, result);
         }
         StepOutcome::Error(error) => (
             format!("pipeline '{profile}' failed at step '{step_id}': {error}"),
@@ -994,7 +1157,7 @@ pub(super) fn stopped_result(
                 "total_steps": total_steps,
             }),
         ),
-        StepOutcome::Success(output) => return completed_result(output),
+        StepOutcome::Success(output) => return completed_result(profile, output),
     };
     ToolCallResult {
         content: vec![ToolContent::text(text)],
@@ -1081,6 +1244,7 @@ pub(super) fn render_elicitation_message(
         return Ok(template.to_owned());
     }
     super::expr::DynamicValue::<String>::parse(template)
+        .map_err(|_| anyhow::anyhow!("it is not a valid expression"))
         .and_then(|value| value.resolve(expr_ctx))
         .map_err(|e| e.to_string())
 }
@@ -1372,22 +1536,23 @@ pub(super) fn evaluate_pipeline_cel_bool(
         return Ok(false);
     }
 
+    match evaluate_cel(trimmed, expr_ctx)? {
+        cel::Value::Bool(b) => Ok(b),
+        _ => Err("its result is not a boolean".to_owned()),
+    }
+}
+
+/// The error goes to the caller of the tool: it holds neither the expression
+/// nor a value.
+fn evaluate_cel(source: &str, expr_ctx: &super::expr::ExprContext) -> Result<cel::Value, String> {
     let program =
-        cel::Program::compile(trimmed).map_err(|e| format!("failed to compile CEL: {}", e))?;
+        cel::Program::compile(source).map_err(|_| "it is not a valid expression".to_owned())?;
     let cel_ctx = expr_ctx
         .to_cel_context()
-        .map_err(|e| format!("failed to build CEL context: {}", e))?;
-    let result = program
+        .map_err(|_| "its variables cannot be read".to_owned())?;
+    program
         .execute(&cel_ctx)
-        .map_err(|e| format!("CEL execution failed: {}", e))?;
-
-    match result {
-        cel::Value::Bool(b) => Ok(b),
-        other => Err(format!(
-            "gate expression must return boolean, got: {:?}",
-            other
-        )),
-    }
+        .map_err(|e| super::expr::failure_reason(&e, source, &expr_ctx.arguments))
 }
 
 /// Evaluate a pipeline CEL transform expression, returning a JSON value.
@@ -1395,16 +1560,7 @@ pub(super) fn evaluate_pipeline_cel_transform(
     expression: &str,
     expr_ctx: &super::expr::ExprContext,
 ) -> Result<Value, String> {
-    let trimmed = expression.trim();
-    let program =
-        cel::Program::compile(trimmed).map_err(|e| format!("failed to compile CEL: {}", e))?;
-    let cel_ctx = expr_ctx
-        .to_cel_context()
-        .map_err(|e| format!("failed to build CEL context: {}", e))?;
-    let result = program
-        .execute(&cel_ctx)
-        .map_err(|e| format!("CEL execution failed: {}", e))?;
-
+    let result = evaluate_cel(expression.trim(), expr_ctx)?;
     Ok(super::expr::cel_value_to_json(&result))
 }
 

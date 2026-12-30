@@ -173,14 +173,14 @@ async fn watch_loop(state: AppState, paths: Vec<PathBuf>, interval: Duration) {
         metrics::counter!("mcpg_admin_reload_triggers_total", "trigger" => "file_watch")
             .increment(1);
 
-        let (success, err_msg) = match &outcome {
+        let success = outcome.is_ok();
+        match &outcome {
             Ok(()) => {
                 info!(
                     duration_ms,
                     paths_changed = ?changed,
                     "config-watch: reload successful"
                 );
-                (true, None)
             }
             Err(e) => {
                 let (failed_tries, wait) = retry.failed(next.clone(), now);
@@ -192,9 +192,8 @@ async fn watch_loop(state: AppState, paths: Vec<PathBuf>, interval: Duration) {
                     next_try_ms = wait.as_millis() as u64,
                     "config-watch: reload failed; keeping current config and trying again after the wait or a change"
                 );
-                (false, Some(e.to_string()))
             }
-        };
+        }
 
         let next_sha_owned: Option<String> = if success {
             Some(state.config.load().canonical_sha256())
@@ -206,7 +205,6 @@ async fn watch_loop(state: AppState, paths: Vec<PathBuf>, interval: Duration) {
         let mut event = mcpg_plugin_host::audit_events::config_reloaded_event(
             "file_watch",
             success,
-            err_msg.as_deref(),
             Some(prev_sha.as_str()),
             next_sha_owned.as_deref(),
         );

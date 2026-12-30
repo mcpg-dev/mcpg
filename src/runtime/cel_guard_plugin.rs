@@ -239,11 +239,14 @@ impl CelGuardPlugin {
                     };
                 }
                 Err(e) => {
-                    // Evaluation error — fail closed
+                    // Evaluation error — fail closed. The library's text
+                    // quotes values, and the caller reads this message.
+                    let reason = super::expr::failure_reason(&e, "", &serde_json::Value::Null);
+                    tracing::warn!(tool = %ctx.tool_name, rule = %rule.name, error = %reason, "an expression of the configuration failed");
                     return GateDecision::Deny {
                         http_status: 500,
                         code: -32603,
-                        message: format!("CEL guard rule '{}' evaluation error: {}", rule.name, e,),
+                        message: format!("CEL guard rule '{}' failed: {reason}", rule.name),
                         error_data: None,
                     };
                 }
@@ -379,6 +382,29 @@ mod tests {
             GateDecision::Deny { message, .. } => {
                 assert!(message.contains("verified identity"));
             }
+            _ => panic!("expected deny"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_rule_denies_and_does_not_quote_its_source() {
+        let config = serde_json::json!({
+            "rules": [{"name": "r", "cel": "'in-the-source' + 1 == 'a'", "deny_message": "no"}]
+        });
+        let decision = CelGuardPlugin::try_from_config(&config)
+            .unwrap()
+            .evaluate_pre_dispatch(
+                &ctx("tool", "verified"),
+                &serde_json::json!({}),
+                None,
+                &serde_json::json!({}),
+            )
+            .await;
+        match decision {
+            GateDecision::Deny { message, .. } => assert_eq!(
+                message,
+                "CEL guard rule 'r' failed: it does not accept the type of an argument or another value"
+            ),
             _ => panic!("expected deny"),
         }
     }

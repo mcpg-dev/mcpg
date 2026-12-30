@@ -120,14 +120,65 @@ async fn rebuild_and_swap(
             let state = state.clone();
             tokio::spawn(async move {
                 retire(&state, replaced).await;
+                release_free_memory().await;
                 drop(running);
             });
             Ok(())
         }
         Err(error) => {
             built.discard().await;
+            release_free_memory().await;
             Err(error)
         }
+    }
+}
+
+/// Give the memory that the stopped plugins freed back to the system. A native
+/// plugin allocates with the C library, and glibc keeps the freed memory in
+/// many heaps: each reload runs on other threads and so fills other heaps.
+async fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static TRIM: OneAtATime = OneAtATime::new();
+        TRIM.run(|| async {
+            let started = std::time::Instant::now();
+            // SAFETY: the call has no precondition; glibc locks each heap itself.
+            let trim = || unsafe { libc::malloc_trim(0) };
+            let _ = tokio::task::spawn_blocking(trim).await;
+            tracing::debug!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "free memory given back after a config reload"
+            );
+        })
+        .await;
+    }
+}
+
+/// Work that never overlaps itself. While one run waits for its turn, further
+/// calls return at once: that run starts after them and does their work too.
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+pub(super) struct OneAtATime {
+    waits: std::sync::atomic::AtomicBool,
+    turn: tokio::sync::Mutex<()>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "gnu")))]
+impl OneAtATime {
+    pub(super) const fn new() -> Self {
+        Self {
+            waits: std::sync::atomic::AtomicBool::new(false),
+            turn: tokio::sync::Mutex::const_new(()),
+        }
+    }
+
+    pub(super) async fn run<W: Future<Output = ()>>(&self, work: impl FnOnce() -> W) {
+        use std::sync::atomic::Ordering;
+        if self.waits.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _turn = self.turn.lock().await;
+        self.waits.swap(false, Ordering::AcqRel);
+        work().await;
     }
 }
 
@@ -198,7 +249,10 @@ async fn build_and_swap(
     // plugin registry first, then extract the cluster coordinator and
     // let capabilities inherit primitives from it.
     #[cfg(test)]
-    state.reloads().probe.watch(&mut built.plugins);
+    state
+        .reloads()
+        .probe
+        .watch(&mut built.plugins, new_config.cluster.is_single_node());
     let PluginBundle {
         registry,
         backend_late_host,
@@ -236,19 +290,23 @@ async fn build_and_swap(
     // path the boot wiring follows: when a `delivery_bus.bus: { kind,
     // … }` override is set, build it; otherwise inherit from the
     // freshly-built coordinator (or fall back to a fresh in-process
-    // MemoryBus).
-    let delivery_pubsub: Arc<dyn mcpg_cluster_api::PubSub> = resolve_capability_bus(
-        new_config.mcp.configurations.delivery.bus.as_ref(),
-        "delivery",
-        cluster_backend.as_ref(),
-    )
-    .await?;
-    let delivery_pubsub =
-        wrap_tenant_bus(wrap_state_bus(delivery_pubsub, &state_cipher), &tenant_seg);
+    // MemoryBus). The in-process bus of a single node goes on: a new one
+    // would not reach the open listen streams.
     let delivery_bus: std::sync::Arc<dyn crate::runtime::delivery_bus::DeliveryBus> =
-        std::sync::Arc::new(crate::runtime::delivery_bus::BusBackedDeliveryBus::new(
-            delivery_pubsub,
-        ));
+        if new_config.cluster.is_single_node() && delivers_alike(&state.config.load(), &new_config)
+        {
+            Arc::clone(state.runtime.load().delivery_bus())
+        } else {
+            let delivery_pubsub: Arc<dyn mcpg_cluster_api::PubSub> = resolve_capability_bus(
+                new_config.mcp.configurations.delivery.bus.as_ref(),
+                "delivery",
+                cluster_backend.as_ref(),
+            )
+            .await?;
+            std::sync::Arc::new(crate::runtime::delivery_bus::BusBackedDeliveryBus::new(
+                wrap_tenant_bus(wrap_state_bus(delivery_pubsub, &state_cipher), &tenant_seg),
+            ))
+        };
 
     // Same override-or-default path the boot wiring uses:
     // `kind: cluster` (or omitted) → inherit primitive from the
@@ -564,6 +622,25 @@ async fn build_and_swap(
         new_runtime.adopt_cp_hooks(&old_runtime);
     }
 
+    // The open listen streams go on where the messages of the new runtime
+    // reach them: over the same in-process bus, or through the same
+    // coordinator.
+    {
+        let old_runtime = state.runtime.load();
+        let through_a_coordinator = |runtime: &GatewayRuntime| {
+            let coordinator = runtime.plugin_registry().cluster_backend();
+            coordinator.is_some_and(|c| c.pub_sub().is_some())
+        };
+        if Arc::ptr_eq(old_runtime.delivery_bus(), new_runtime.delivery_bus())
+            || (!new_config.cluster.is_single_node()
+                && delivers_alike(&state.config.load(), &new_config)
+                && through_a_coordinator(&old_runtime)
+                && through_a_coordinator(&new_runtime))
+        {
+            new_runtime.adopt_listen_streams(&old_runtime);
+        }
+    }
+
     // Re-wire federation, preserving imported capabilities across the swap:
     // the new engine republishes the old engine's imports under the new
     // config's governance (no flicker, no stale rule), carries the old
@@ -766,10 +843,7 @@ async fn build_and_swap(
     old_runtime.subscriptions().shutdown().await;
     new_watch_engine.attach_cluster(fleet_watch).await;
 
-    // Re-wire the cluster audit emitter + start a
-    // fresh watch_peers subscriber on the new registry. The prior
-    // subscriber's stream will end when the old coordinator drops.
-    spawn_cluster_audit_taps(&state.runtime.load());
+    wire_cluster_audit(&state.runtime.load());
 
     if events_listed_changed {
         crate::runtime::events::builtin::announce_list_changed(&session_store, &new_delivery_bus);
@@ -850,6 +924,8 @@ async fn build_and_swap(
             }
         }
     }
+
+    old_runtime.end_listen_streams(&state.runtime.load());
 
     info!("gateway runtime reloaded successfully");
     Ok(old_runtime)

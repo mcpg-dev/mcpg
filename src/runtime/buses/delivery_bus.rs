@@ -9,7 +9,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::runtime::pipeline_store::DeliveryMessage;
 
@@ -28,6 +30,43 @@ pub trait DeliveryBus: Send + Sync + std::fmt::Debug {
         session_id: &str,
         message: DeliveryMessage,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>>;
+}
+
+/// Ends the open `subscriptions/listen` streams that a config reload leaves
+/// without messages.
+#[derive(Debug, Default)]
+pub(crate) struct ListenStreams {
+    /// Shared with the next runtime while its messages reach the streams.
+    all: Arc<CancellationToken>,
+    /// The streams with resources: the subscription of a resource belongs to
+    /// one runtime, so they end with it.
+    with_resources: CancellationToken,
+}
+
+impl ListenStreams {
+    /// Those of a next runtime that goes on with the streams of this one.
+    pub(crate) fn next(&self) -> Self {
+        Self {
+            all: Arc::clone(&self.all),
+            with_resources: CancellationToken::new(),
+        }
+    }
+
+    pub(crate) fn end(&self, with_resources: bool) -> CancellationToken {
+        if with_resources {
+            self.with_resources.clone()
+        } else {
+            (*self.all).clone()
+        }
+    }
+
+    /// `next` is in service: end what it does not go on with.
+    pub(crate) fn replaced_by(&self, next: &Self) {
+        self.with_resources.cancel();
+        if !Arc::ptr_eq(&self.all, &next.all) {
+            self.all.cancel();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

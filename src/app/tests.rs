@@ -1857,6 +1857,85 @@ async fn a_transport_starts_with_the_router_and_publishes_its_url() {
 }
 
 #[tokio::test]
+async fn a_transport_serves_the_new_config_after_a_reload_that_frees_its_plugin_set() {
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+    let config = |tool: &str| {
+        format!(
+            r#"
+observability: {{ logs: {{ enabled: false }} }}
+gateway: {{ server: {{ allow_private_backends: true }} }}
+mcp:
+  capabilities:
+    tools:
+      - name: {tool}
+        description: Answers.
+        governance: {{ minimum_trust: unauthenticated }}
+        backend: {{ kind: http, url: "http://127.0.0.1:9/", method: get }}
+"#
+        )
+    };
+    let state = build_from_config(
+        AppConfig::load_from_yaml_str(&config("boot")).expect("the config loads"),
+        Vec::new(),
+    )
+    .await
+    .expect("the gateway boots");
+    let stub = IngressStub::new();
+    let transport: std::sync::Arc<dyn mcpg_plugin_protocol::transport::Transport> = stub.clone();
+    assert!(state.reloads().probe.transport.set(transport).is_ok());
+    reload_config_from_yaml(&state, &config("old"))
+        .await
+        .expect("a reload that brings the transport");
+
+    let (context, _) = http_context(crate::transports::http::router(
+        state.clone(),
+        "/health",
+        "/mcp",
+    ));
+    let (handles, started_from) = {
+        let registry = state.runtime.load().plugin_registry_arc();
+        let handles = start_extra_transports(
+            &[kind_ref(INGRESS_STUB_ID)],
+            &[ingress_stub_entry()],
+            "single_node",
+            &registry,
+            &context,
+        )
+        .await
+        .expect("the transport starts");
+        (handles, std::sync::Arc::downgrade(&registry))
+    };
+    reload_config_from_yaml(&state, &config("new"))
+        .await
+        .expect("the reload");
+    tokio::time::timeout(LIMIT, async {
+        while started_from.strong_count() > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the transport keeps the whole plugin set");
+
+    let server = stub.server.lock().unwrap().clone().expect("a server");
+    let head = mcpg_plugin_protocol::transport::HttpIngressRequestHead {
+        method: "GET".into(),
+        uri: "/health?detail=bindings".into(),
+        ..Default::default()
+    };
+    let response = server.serve(head, bytes::Bytes::new()).await;
+    assert_eq!(response.head.status, 200);
+    let mut body = Vec::new();
+    let mut frames = response.body;
+    while let Some(frame) = futures::StreamExt::next(&mut frames).await {
+        body.extend_from_slice(&frame.unwrap());
+    }
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("the health answer");
+    let bindings: Vec<_> = body["bindings"].as_object().unwrap().keys().collect();
+    assert_eq!(bindings, ["new"]);
+    drop(handles);
+}
+
+#[tokio::test]
 async fn a_public_url_already_known_is_kept() {
     let stub = IngressStub::new();
     let reg = registry_with_ingress_stub(stub);

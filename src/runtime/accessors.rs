@@ -33,13 +33,35 @@ impl GatewayRuntime {
         self.cancellation_tokens = Arc::clone(&previous.cancellation_tokens);
     }
 
+    /// Take over the open listen streams of the runtime a reload replaces:
+    /// what this runtime publishes reaches them.
+    pub(crate) fn adopt_listen_streams(&mut self, previous: &GatewayRuntime) {
+        self.listen_streams = previous.listen_streams.next();
+    }
+
+    /// The end of a listen stream opened now, with or without
+    /// `resources/updated` targets.
+    pub(crate) fn listen_stream_end(
+        &self,
+        with_resources: bool,
+    ) -> tokio_util::sync::CancellationToken {
+        self.listen_streams.end(with_resources)
+    }
+
+    /// End the listen streams that `next` did not take over, after the last
+    /// message of the reload is published.
+    pub(crate) fn end_listen_streams(&self, next: &GatewayRuntime) {
+        self.listen_streams.replaced_by(&next.listen_streams);
+    }
+
     /// Install the bus this runtime tells and hears the ends of sessions on.
     pub(crate) fn set_session_fleet(&mut self, fleet: session_fleet::SessionFleet) {
         self.session_fleet = fleet;
     }
 
-    /// Start hearing the fleet: the cancellation bus, and the ends of
-    /// sessions the other replicas record. A no-op while they run.
+    /// Start hearing the fleet: the cancellation bus, the ends of sessions
+    /// the other replicas record, and the replicas that come and go. A no-op
+    /// while they run.
     pub(crate) fn start_cluster_listeners(self: &Arc<Self>) {
         let mut listeners = self
             .cluster_listeners
@@ -50,6 +72,7 @@ impl GatewayRuntime {
         }
         listeners.push(self.spawn_cancellation_subscriber());
         listeners.extend(self.session_fleet.listen(Arc::downgrade(self)));
+        listeners.extend(crate::app::audit_cluster_members(&self.plugin_registry));
     }
 
     #[cfg(test)]
@@ -57,9 +80,15 @@ impl GatewayRuntime {
         !self.cluster_listeners.lock().unwrap().is_empty()
     }
 
+    /// Cancelled once a reload or the stop retires this runtime.
+    pub(crate) fn retired(&self) -> tokio_util::sync::CancellationToken {
+        self.retired.clone()
+    }
+
     /// Stop hearing the fleet: a runtime a reload retired acts on nothing
     /// more, and its subscriptions end before its coordinator does.
     pub(crate) async fn stop_cluster_listeners(&self) {
+        self.retired.cancel();
         let listeners = std::mem::take(
             &mut *self
                 .cluster_listeners
@@ -247,7 +276,7 @@ impl GatewayRuntime {
         self.aauth_resource = resource;
     }
 
-    pub fn backend_health(&self) -> &backend_health::BackendHealthMap {
+    pub fn backend_health(&self) -> &backend_health::BackendHealth {
         &self.backend_health
     }
 

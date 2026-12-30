@@ -22,13 +22,27 @@ use arc_swap::ArcSwap;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use serde_json::Value;
+use tokio::sync::mpsc::{Receiver, Sender};
+use tokio_util::sync::CancellationToken;
 
 use crate::app::AppState;
 use crate::protocol::ProtocolError;
 use crate::protocol::v_2026_07_28::wire::subscriptions::{
     self, SubscriptionTarget, SubscriptionsListenParams,
 };
+use crate::runtime::pipeline_store::DeliveryMessage;
 use crate::runtime::{GatewayRuntime, RequestContext};
+
+/// How long a stream that a reload ends stays open: the messages the reload
+/// published are on their way, through a coordinator too.
+const LAST_MESSAGES: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The messages that wait for a slow client; it gets them before the end.
+const QUEUE: usize = 64;
+
+/// The resource subscriptions of a stream, until the first of its end and
+/// the end of its config.
+type HeldResources = parking_lot::Mutex<Option<ResourceSubscriptionGuard>>;
 
 /// Concurrent listen streams per session, keyed by session id.
 pub(crate) type SseStreamCounts =
@@ -150,17 +164,19 @@ impl ListenRefusal {
 /// The frames of one `subscriptions/listen` stream, in order: the
 /// `notifications/subscriptions/acknowledged` frame with the honored filter,
 /// each matching notification with the subscription id in `_meta`, and —
-/// when the server ends the stream because the session ended — the listen
-/// request's result. No frame has an SSE event id: a dropped stream is not
-/// resumed, the client listens again.
+/// when the server ends the stream because the session ended or a config
+/// reload leaves it without messages — the listen request's result. No frame
+/// has an SSE event id: a dropped stream is not resumed, the client listens
+/// again.
 ///
 /// Owns the session's stream slot, the stream's resource subscriptions and
 /// the row of an anonymous caller's session; all are released when the
-/// stream is dropped, the row last.
+/// stream is dropped, the row last. A reload that ends the stream releases
+/// the resource subscriptions, whether the client reads or not.
 pub(crate) struct ListenStream {
     frames: BoxStream<'static, Value>,
     _slot: SseStreamSlot,
-    _resources: Option<ResourceSubscriptionGuard>,
+    _resources: Arc<HeldResources>,
     _row: Option<EphemeralRow>,
 }
 
@@ -285,13 +301,22 @@ pub(crate) async fn open_listen(
     let targets = params.subscriptions;
     let subscription_id = request_id.clone();
     let receipts = UpdateReceipts::new(&state.runtime, ctx);
-    let ended: Pin<Box<dyn Future<Output = ()> + Send>> =
+    let session_ended: Pin<Box<dyn Future<Output = ()> + Send>> =
         match runtime.session_store().session_lifetime(session_id) {
             Some(lifetime) => Box::pin(lifetime.ended()),
             None => Box::pin(std::future::pending()),
         };
+    let replaced = runtime.listen_stream_end(!established.is_empty());
     let deliveries = runtime.subscribe_session_delivery(session_id).await;
-    let live = tokio_stream::wrappers::ReceiverStream::new(deliveries)
+    let resources = Arc::new(HeldResources::new(resources));
+    let (queue, queued) = tokio::sync::mpsc::channel(QUEUE);
+    tokio::spawn(feed(
+        deliveries,
+        queue,
+        replaced,
+        Arc::downgrade(&resources),
+    ));
+    let live = tokio_stream::wrappers::ReceiverStream::new(queued)
         .filter_map(move |delivery| {
             std::future::ready(listen_frame(
                 &targets,
@@ -300,9 +325,10 @@ pub(crate) async fn open_listen(
                 delivery.jsonrpc_message,
             ))
         })
-        .take_until(ended);
-    // The session ended (terminated, or idle everywhere): the result tells
-    // the client the close is orderly, not a dropped connection.
+        .take_until(session_ended);
+    // The session ended (terminated, or idle everywhere), or a reload left
+    // the stream without messages: the result tells the client the close is
+    // orderly, not a dropped connection.
     let close = subscriptions::closed_stream_result(&request_id);
     let frames = futures::stream::once(std::future::ready(ack))
         .chain(live)
@@ -314,6 +340,42 @@ pub(crate) async fn open_listen(
         _resources: resources,
         _row: row,
     })
+}
+
+/// Pass the messages of the delivery bus to the queue of a stream, until
+/// [`LAST_MESSAGES`] after `replaced`. Ends the bus subscription and
+/// `resources` then.
+///
+/// A task of its own, not a part of the stream: a client that does not read
+/// keeps its queue and its connection, but nothing of the replaced config.
+///
+/// No client misses a message without a sign: one that falls so far behind
+/// that a message is lost gets the end of the stream after its queue, listens
+/// again and reads again what it follows.
+async fn feed(
+    mut bus: Receiver<DeliveryMessage>,
+    queue: Sender<DeliveryMessage>,
+    replaced: CancellationToken,
+    resources: Weak<HeldResources>,
+) {
+    let last = async {
+        replaced.cancelled().await;
+        tokio::time::sleep(LAST_MESSAGES).await;
+    };
+    let pass = async {
+        while let Some(message) = bus.recv().await {
+            if queue.send(message).await.is_err() {
+                break;
+            }
+        }
+    };
+    tokio::select! {
+        () = last => {}
+        () = pass => {}
+        () = queue.closed() => {}
+    }
+    let resources = resources.upgrade().and_then(|held| held.lock().take());
+    drop(resources);
 }
 
 /// The frame a delivery becomes on a listen stream: `None` when no target
@@ -697,4 +759,80 @@ async fn register_resource_subscriptions(
         admitted,
         on_close: Some((Arc::downgrade(runtime_handle), close_events)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::delivery_bus::{BusBackedDeliveryBus, DeliveryBus as _};
+
+    fn message() -> DeliveryMessage {
+        DeliveryMessage {
+            kind: crate::runtime::pipeline_store::DeliveryKind::Notification,
+            jsonrpc_message: Value::Null,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_missed_a_message_ends() {
+        const SENT: usize = 1000;
+        let bus = BusBackedDeliveryBus::new_in_memory();
+        let (queue, mut queued) = tokio::sync::mpsc::channel(QUEUE);
+        let from_bus = bus.subscribe("session").await;
+        let goes_on = CancellationToken::new();
+        tokio::spawn(feed(from_bus, queue, goes_on, Weak::new()));
+
+        for _ in 0..SENT {
+            bus.publish("session", message()).await.expect("published");
+            tokio::task::yield_now().await;
+        }
+
+        let read = async {
+            let mut read = 0;
+            while queued.recv().await.is_some() {
+                read += 1;
+            }
+            read
+        };
+        let read = tokio::time::timeout(LAST_MESSAGES, read)
+            .await
+            .expect("the stream ends");
+        assert!((QUEUE..SENT).contains(&read), "{read} messages");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_read_keeps_its_queue_and_not_the_bus() {
+        let (sender, bus) = tokio::sync::mpsc::channel(2 * QUEUE);
+        let (queue, mut queued) = tokio::sync::mpsc::channel(QUEUE);
+        let replaced = CancellationToken::new();
+        let resources = Arc::new(HeldResources::new(Some(ResourceSubscriptionGuard {
+            leases: Arc::default(),
+            admitted: None,
+            on_close: None,
+        })));
+        tokio::spawn(feed(
+            bus,
+            queue,
+            replaced.clone(),
+            Arc::downgrade(&resources),
+        ));
+
+        replaced.cancel();
+        // More than the queue takes: the end does not wait for a client.
+        for _ in 0..2 * QUEUE {
+            sender.send(message()).await.expect("the bus is open");
+        }
+        tokio::time::timeout(LAST_MESSAGES * 2, sender.closed())
+            .await
+            .expect("the bus subscription ends");
+        while resources.lock().is_some() {
+            tokio::task::yield_now().await;
+        }
+
+        let mut read = 0;
+        while queued.recv().await.is_some() {
+            read += 1;
+        }
+        assert_eq!(read, QUEUE);
+    }
 }

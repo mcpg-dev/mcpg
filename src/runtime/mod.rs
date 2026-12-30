@@ -753,7 +753,7 @@ pub struct GatewayRuntime {
     /// refcounts, and the holders that keep both alive. Every subscribe and
     /// release goes through it, so the three cannot drift apart.
     subscription_service: Arc<subscriptions::SubscriptionService>,
-    backend_health: backend_health::BackendHealthMap,
+    backend_health: backend_health::BackendHealth,
     cancellation_bus: Arc<dyn cancellation_bus::CancellationBus>,
     /// Local `target_id` → cancellation registry. When the
     /// cancellation-bus subscriber (spawned at startup) receives an event
@@ -768,10 +768,16 @@ pub struct GatewayRuntime {
     /// The bus this runtime tells and hears the ends of sessions on.
     session_fleet: session_fleet::SessionFleet,
     /// What this runtime hears the fleet through: the cancellation
-    /// subscriber and the listener for the ends of sessions. Started by
+    /// subscriber, the listener for the ends of sessions and the one for the
+    /// cluster members. Started by
     /// [`Self::start_cluster_listeners`], stopped when a reload retires the
     /// runtime.
     cluster_listeners: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Cancelled when the listeners stop: what outlives a config gives back
+    /// what it holds on this runtime's coordinator.
+    retired: tokio_util::sync::CancellationToken,
+    /// Ends the open listen streams that a reload leaves without messages.
+    listen_streams: delivery_bus::ListenStreams,
     /// Completion rate limiter: one token bucket per key.
     /// `completion_rate_limit_per_sec` of `None` disables it.
     /// Perf: DashMap avoids Mutex contention on the completion hot path.

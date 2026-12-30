@@ -559,6 +559,28 @@ pub(crate) fn default_capability_bus(
     Arc::new(crate::builtins::cluster_primitives::MemoryBus::new()) as Arc<dyn PubSub>
 }
 
+/// Whether `old` and `new` name the same way for the messages of the
+/// `subscriptions/listen` streams: the default bus of the same coordinator.
+/// A delivery bus of its own is new with each config.
+pub(crate) fn delivers_alike(
+    old: &crate::config::AppConfig,
+    new: &crate::config::AppConfig,
+) -> bool {
+    fn coordinators(
+        config: &crate::config::AppConfig,
+    ) -> impl Iterator<Item = &crate::config::PluginEntryConfig> {
+        config.plugins.iter().filter(|p| p.class == "cluster")
+    }
+    let of_the_coordinator = |config: &crate::config::AppConfig| {
+        let bus = config.mcp.configurations.delivery.bus.as_ref();
+        bus.is_none_or(crate::config::BusOverrideConfig::is_cluster_meta)
+    };
+    of_the_coordinator(old)
+        && of_the_coordinator(new)
+        && old.cluster == new.cluster
+        && coordinators(old).eq(coordinators(new))
+}
+
 // ---------------------------------------------------------------------------
 // Per-capability store/bus override resolvers
 // ---------------------------------------------------------------------------
@@ -772,28 +794,27 @@ pub(crate) async fn build_bus_from_override(
     }
 }
 
-/// Wire the cluster_metering global audit
-/// emitter to the freshly-built `Arc<PluginRegistry>` and spawn
-/// the centralized `watch_peers` subscriber so peer-event audit
-/// emission goes through ONE consumer (avoiding the fan-out
-/// duplication that per-subscriber tapping would produce).
-///
-/// Idempotent across hot reloads: `set_audit_emitter` replaces
-/// the global handle and any in-flight prior subscriber will
-/// either continue (its Arc is still alive) or silently no-op
-/// (Weak upgrade returns None) until the new subscriber arrives.
-pub(crate) fn spawn_cluster_audit_taps(runtime: &GatewayRuntime) {
-    let registry_arc = runtime.plugin_registry_arc();
-    mcpg_plugin_host::cluster_metering::set_audit_emitter(Arc::downgrade(&registry_arc));
+/// Send the audit events of cluster leases to the plugins of `runtime`.
+pub(crate) fn wire_cluster_audit(runtime: &GatewayRuntime) {
+    let registry = runtime.plugin_registry_arc();
+    mcpg_plugin_host::cluster_metering::set_audit_emitter(Arc::downgrade(&registry));
+}
 
-    let coordinator = match registry_arc.cluster_backend() {
-        Some(c) => c,
-        None => return,
-    };
-    let registry_for_task = registry_arc.clone();
-    tokio::spawn(async move {
+/// Record in the audit log which other replicas join, leave or change their
+/// health. One task does this for a runtime, so an event is recorded once.
+///
+/// The stream keeps the coordinator alive and need not end, so whoever
+/// retires `registry` must end the task.
+pub(crate) fn audit_cluster_members(
+    registry: &Arc<mcpg_plugin_host::PluginRegistry>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let coordinator = registry.cluster_backend()?;
+    let registry = Arc::downgrade(registry);
+    Some(tokio::spawn(async move {
         use futures::StreamExt;
         let mut stream = coordinator.watch_peers().await;
+        let own_node = coordinator.node_info().await.node_id;
+        drop(coordinator);
         while let Some(event) = stream.next().await {
             let (kind, node_id, health) = match &event {
                 mcpg_cluster_api::PeerEvent::Joined { peer } => {
@@ -806,13 +827,21 @@ pub(crate) fn spawn_cluster_audit_taps(runtime: &GatewayRuntime) {
                     Some(format!("{:?}", health).to_ascii_lowercase()),
                 ),
             };
+            // A coordinator may list this node too, and a config reload
+            // takes it off the list for a moment.
+            if node_id == own_node {
+                continue;
+            }
+            let Some(registry) = registry.upgrade() else {
+                break;
+            };
             let audit_event = mcpg_plugin_host::audit_events::cluster_member_event(
                 kind,
                 &node_id,
                 health.as_deref(),
                 None,
             );
-            let _ = registry_for_task.emit_audit_event(&audit_event).await;
+            let _ = registry.emit_audit_event(&audit_event).await;
         }
-    });
+    }))
 }

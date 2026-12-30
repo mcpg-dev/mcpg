@@ -24,12 +24,17 @@ use mcpg_mcp_client::auth::{
     CredentialFlow, DiscoveredOauth, GRANT_PROFILE_ID_JAG, GRANT_TYPE_JWT_BEARER, IdJagSupport,
 };
 
+use tokio_util::sync::CancellationToken;
+
 use client::{EntryStatus, RegistryClient};
 use map::{SkipReason, federation_for_entry};
 
 /// Scheduler granularity; each registry syncs on its own
 /// `sync.interval_secs` cadence on top of this tick.
 const TICK: Duration = Duration::from_secs(15);
+
+/// How long a replaced coordinator has to take the lead back.
+const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 
 /// Federations synthesized from `mcp.registries`, composed onto every
 /// reload's config. Empty until the first successful sync.
@@ -283,29 +288,30 @@ struct RegistryRun {
 
 impl RegistrySyncer {
     pub(crate) fn spawn(state: AppState) {
-        tokio::spawn(async move {
-            Self {
-                state,
-                overlay_fence_seen: std::sync::atomic::AtomicU64::new(0),
-            }
-            .run()
-            .await;
-        });
+        // Desynchronize replicas: each instance starts its cadence at a
+        // random offset so a fleet doesn't stampede the registry.
+        let jitter = Duration::from_secs(u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 30));
+        tokio::spawn(Self::new(state).run(jitter, TICK));
+    }
+
+    pub(crate) fn new(state: AppState) -> Self {
+        Self {
+            state,
+            overlay_fence_seen: std::sync::atomic::AtomicU64::new(0),
+        }
     }
 
     /// The cluster backend when this deployment is clustered; `None` on
     /// single_node (run unconditionally, no KV traffic). Read per tick:
-    /// a config reload rebuilds the runtime (and its coordinator), and a
-    /// stale lease simply fails renewal and re-contends.
-    fn leadership(&self) -> Option<Arc<dyn mcpg_cluster_api::ClusterBackend>> {
+    /// a config reload rebuilds the runtime, and its coordinator. With it
+    /// comes the token that ends when that coordinator is replaced.
+    fn leadership(&self) -> Option<(Arc<dyn mcpg_cluster_api::ClusterBackend>, CancellationToken)> {
         if self.state.config.load().cluster.is_single_node() {
             return None;
         }
-        self.state
-            .runtime
-            .load()
-            .plugin_registry()
-            .cluster_backend()
+        let runtime = self.state.runtime.load();
+        let backend = runtime.plugin_registry().cluster_backend()?;
+        Some((backend, runtime.retired()))
     }
 
     /// The overlay KV, wrapped exactly like every other capability store.
@@ -446,32 +452,58 @@ impl RegistrySyncer {
         }
     }
 
-    async fn run(self) {
-        // Desynchronize replicas: each instance starts its cadence at a
-        // random offset so a fleet doesn't stampede the registry.
-        let jitter = Duration::from_secs(u64::from(uuid::Uuid::new_v4().as_bytes()[0] % 30));
-        tokio::time::sleep(jitter).await;
+    pub(crate) async fn run(self, delay: Duration, every: Duration) {
+        tokio::time::sleep(delay).await;
 
         // Warm start: adopt any published snapshot before the first
         // crawl so a rebooted replica serves registry federations
         // immediately (and a registry outage at boot is bridged).
-        if let Some(backend) = self.leadership() {
+        if let Some((backend, _)) = self.leadership() {
             self.adopt_kv_overlay(&backend).await;
         }
 
         let mut runs: BTreeMap<String, RegistryRun> = BTreeMap::new();
         let mut lease: Option<mcpg_cluster_api::BoxActiveLease> = None;
-        let lease_ttl = TICK.saturating_mul(3).max(Duration::from_secs(30));
-        let mut tick = tokio::time::interval(TICK);
+        // Ends when the coordinator that gave `lease` is replaced.
+        let mut retired = CancellationToken::new();
+        let lease_ttl = every.saturating_mul(3).max(Duration::from_secs(30));
+        let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            tick.tick().await;
+            tokio::select! {
+                biased;
+                // A lease keeps its coordinator alive, and with it the
+                // connection: give it back at once, and take the lead on
+                // the new coordinator at the next tick.
+                () = retired.cancelled(), if lease.is_some() => {
+                    if let Some(held) = lease.take() {
+                        let limit = RELEASE_LIMIT.min(every);
+                        match tokio::time::timeout(limit, held.release()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                tracing::debug!(%error, "registry sync lease release failed; it expires on its own");
+                            }
+                            Err(_) => {
+                                tracing::debug!("the replaced coordinator did not take the registry sync lease back in time; it expires on its own");
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ = tick.tick() => {}
+            }
             let config = self.state.config.load_full();
             let registries = &config.mcp.registries;
 
             // Clustered: only the leader crawls; followers adopt the
             // leader's snapshot from the coordinator KV.
-            let leadership = self.leadership();
+            let leadership = self.leadership().map(|(backend, ends)| {
+                // A lease from before a reload keeps the token it came with.
+                if lease.is_none() {
+                    retired = ends;
+                }
+                backend
+            });
             if let Some(backend) = &leadership
                 && !crate::runtime::reaper_leadership::maintain_leadership(
                     LEADER_ROLE,

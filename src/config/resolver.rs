@@ -114,7 +114,7 @@ pub async fn resolve_authorization_server(
         .await
         .context(AT)?;
     let resolved: super::AuthorizationServerConfig =
-        serde_json::from_value(value).with_context(|| format!("{AT}: resolved values"))?;
+        serde_json::from_value(value).map_err(|_| wrong_type(AT))?;
     resolved
         .validate()
         .context("once its `${env.…}` and `${secret.…}` are resolved")?;
@@ -137,7 +137,63 @@ pub async fn resolve_watch_strategy(
     resolve_config_value(&mut value, registry, secrets)
         .await
         .map_err(|e| anyhow::anyhow!("{at}: {e:#}"))?;
-    serde_json::from_value(value).with_context(|| format!("{at}: resolved values"))
+    serde_json::from_value(value).map_err(|_| wrong_type(at))
+}
+
+/// The error for a resolved value that its field does not accept. The
+/// decoder's own text quotes the value, so it is not used.
+fn wrong_type(at: &str) -> anyhow::Error {
+    anyhow::anyhow!("{at}: a value from a reference does not have the type of its field")
+}
+
+/// The settings of `declared` that have another value in `resolved`: those
+/// that [`resolve_config_value`] filled from a reference, as JSON pointers.
+pub fn filled_settings(declared: &Value, resolved: &Value) -> Vec<String> {
+    fn walk(declared: &Value, resolved: &Value, at: &str, out: &mut Vec<String>) {
+        match (declared, resolved) {
+            (Value::Object(a), Value::Object(b)) => {
+                for (key, value) in a {
+                    if let Some(other) = b.get(key) {
+                        walk(value, other, &format!("{at}/{key}"), out);
+                    }
+                }
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                for (index, (value, other)) in a.iter().zip(b).enumerate() {
+                    walk(value, other, &format!("{at}/{index}"), out);
+                }
+            }
+            (a, b) if a != b => out.push(at.to_owned()),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(declared, resolved, "", &mut out);
+    out.sort();
+    out
+}
+
+/// Why a backend plugin did not accept a binding, for the log and the admin
+/// API. A plugin can quote a setting that it refuses, and `filled` names the
+/// settings with a value from a reference: with one of those, only their
+/// names are given and not the text of the plugin.
+pub fn registration_error(error: &mcpg_plugin_protocol::BackendError, filled: &[String]) -> String {
+    const NAMED: usize = 10;
+    match error {
+        mcpg_plugin_protocol::BackendError::InvalidSpec { .. } if !filled.is_empty() => {
+            let more = match filled.len().saturating_sub(NAMED) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            format!(
+                "invalid binding spec: the plugin refused a setting. Check the values that the \
+                 references give to {}{more}, then the other settings of the binding. The text \
+                 of the plugin is withheld, because it can hold such a value.",
+                filled[..filled.len().min(NAMED)].join(", ")
+            )
+        }
+        _ => error.to_string(),
+    }
 }
 
 /// `bindings` with the strategy of every `watch:` block resolved by
@@ -425,6 +481,47 @@ mod tests {
         );
         assert!(error.contains("resources[2].watch.strategy"), "{error}");
         assert!(error.contains("${secret.MISSING}"), "{error}");
+    }
+
+    #[test]
+    fn a_refused_binding_names_the_settings_with_a_reference_and_not_their_values() {
+        let declared = serde_json::json!({
+            "url": "${env.URL}", "timeout_ms": 5,
+            "headers": {"x-key": "Bearer ${secret.KEY}", "x-plain": "a"},
+            "list": ["a", "env://B"],
+        });
+        let resolved = serde_json::json!({
+            "url": "canary-url", "timeout_ms": 5,
+            "headers": {"x-key": "Bearer canary-key", "x-plain": "a"},
+            "list": ["a", "canary-b"],
+        });
+        let filled = filled_settings(&declared, &resolved);
+        assert_eq!(filled, ["/headers/x-key", "/list/1", "/url"]);
+        assert!(filled_settings(&declared, &declared).is_empty());
+
+        let refused = mcpg_plugin_protocol::BackendError::InvalidSpec {
+            message: "url must start with ldap://, got 'canary-url'".to_owned(),
+        };
+        let text = registration_error(&refused, &filled);
+        assert!(!text.contains("canary"), "{text}");
+        assert!(
+            text.contains("give to /headers/x-key, /list/1, /url, then"),
+            "{text}"
+        );
+        assert_eq!(registration_error(&refused, &[]), refused.to_string());
+
+        let many: Vec<String> = (0..12).map(|n| format!("/s{n}")).collect();
+        let text = registration_error(&refused, &many);
+        assert!(text.contains("/s9 and 2 more, then"), "{text}");
+        assert!(!text.contains("/s10"), "{text}");
+
+        let unreachable = mcpg_plugin_protocol::BackendError::Transport {
+            message: "connection refused".to_owned(),
+        };
+        assert_eq!(
+            registration_error(&unreachable, &filled),
+            unreachable.to_string()
+        );
     }
 
     #[tokio::test]

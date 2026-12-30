@@ -1582,6 +1582,7 @@ pub(crate) async fn build_plugin_registry_in(
             // thread the resolved-ref hint so the plugin's rotation
             // subscription scopes eviction to those URIs — identical to
             // the SQL/HTTP static paths.
+            let declared = spec.clone();
             let report =
                 crate::config::resolver::resolve_config_value(&mut spec, registry, &secrets)
                     .await
@@ -1591,6 +1592,7 @@ pub(crate) async fn build_plugin_registry_in(
                             binding.name
                         )
                     })?;
+            let filled = crate::config::resolver::filled_settings(&declared, &spec);
             inject_secret_refs_hint(&mut spec, &report.resolved_refs);
             resolved_secret_refs.extend(report.resolved_refs);
             let name = binding.name.clone();
@@ -1612,9 +1614,10 @@ pub(crate) async fn build_plugin_registry_in(
                 });
             result.map_err(|e| {
                 anyhow::anyhow!(
-                    "register dynamic backend binding '{}' (kind {}): {e}",
+                    "register dynamic backend binding '{}' (kind {}): {}",
                     binding.name,
-                    kind
+                    kind,
+                    crate::config::resolver::registration_error(&e, &filled)
                 )
             })?;
             info!(
@@ -1709,6 +1712,7 @@ pub(crate) async fn build_plugin_registry_in(
                     kind,
                 ));
             }
+            let declared = spec.clone();
             let report =
                 crate::config::resolver::resolve_config_value(&mut spec, registry, &secrets)
                     .await
@@ -1719,6 +1723,7 @@ pub(crate) async fn build_plugin_registry_in(
                             binding_name
                         )
                     })?;
+            let filled = crate::config::resolver::filled_settings(&declared, &spec);
             inject_secret_refs_hint(&mut spec, &report.resolved_refs);
             resolved_secret_refs.extend(report.resolved_refs);
             // A pipeline step's config-origin cred/resource refs are as
@@ -1759,10 +1764,11 @@ pub(crate) async fn build_plugin_registry_in(
                 });
             result.map_err(|e| {
                 anyhow::anyhow!(
-                    "register pipeline step '{}' of binding '{}' (kind {}): {e}",
+                    "register pipeline step '{}' of binding '{}' (kind {}): {}",
                     step.id(),
                     binding_name,
-                    kind
+                    kind,
+                    crate::config::resolver::registration_error(&e, &filled)
                 )
             })?;
             info!(

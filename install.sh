@@ -29,7 +29,8 @@
 #   --no-verify     / MCPG_NO_VERIFY=1   skip sha256 + cosign verification.
 #
 # Covers the platforms the release lanes ship: linux {x86_64,aarch64} ×
-# {gnu, musl}, macOS arm64. Windows ships a `.zip` — download it from the
+# {gnu, musl}, macOS arm64. The musl binaries need libgcc (Alpine:
+# `apk add libgcc`). Windows ships a `.zip` — download it from the
 # GitHub release directly (this sh installer doesn't target Windows).
 # ─────────────────────────────────────────────────────────────────────────────
 set -eu
@@ -209,6 +210,14 @@ case ":${PATH}:" in
   *":${DIR}:"*) : ;;
   *) echo "install.sh: NOTE — ${DIR} is not on your PATH; add it (e.g. export PATH=\"${DIR}:\$PATH\")." ;;
 esac
+broken=""
 for b in $BINS; do
-  "${DIR}/${b}" --version 2>/dev/null || true
+  "${DIR}/${b}" --version 2>>"${tmp}/start.log" || broken="${broken} ${b}"
 done
+if [ -n "$broken" ]; then
+  head -5 "${tmp}/start.log" >&2
+  if [ "$LIBC" = "musl" ] && grep -q libgcc_s "${tmp}/start.log"; then
+    err "installed, but the programs need libgcc to start: apk add libgcc"
+  fi
+  err "installed, but these do not start on this machine:${broken}"
+fi

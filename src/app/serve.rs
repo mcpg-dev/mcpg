@@ -80,7 +80,12 @@ pub async fn run(state: AppState) -> Result<()> {
         // runtime" record. Only emits when at least one ref exists
         // (default config produces an empty list and skips the
         // event).
-        let secret_refs = crate::config::secret_scan::scan_app_config(&config);
+        let providers: Vec<String> = registry
+            .bound_secret_schemes()
+            .into_iter()
+            .map(|(scheme, _)| scheme)
+            .collect();
+        let secret_refs = crate::config::secret_scan::scan_app_config(&config, &providers);
         if !secret_refs.is_empty() {
             let refs_json =
                 serde_json::to_value(&secret_refs).unwrap_or_else(|_| serde_json::json!([]));
@@ -172,8 +177,9 @@ pub async fn run(state: AppState) -> Result<()> {
         }
     };
 
-    // The cancellation subscriber and the listener for the ends of sessions;
-    // a config reload moves them to the runtime it installs.
+    // The cancellation subscriber and the listeners for the ends of sessions
+    // and for the cluster members; a config reload moves them to the runtime
+    // it installs.
     state.runtime.load_full().start_cluster_listeners();
 
     // Registry auto-federation: crawls `mcp.registries` and composes the
@@ -182,18 +188,7 @@ pub async fn run(state: AppState) -> Result<()> {
     // registries are configured.
     crate::runtime::registry_sync::RegistrySyncer::spawn(state.clone());
 
-    // Spawn per-binding health prober (if enabled)
-    let health_prober_handle = if config.gateway.server.health_check.enabled {
-        let prober = crate::runtime::backend_health::BackendHealthProber::new(
-            config.gateway.server.health_check.clone(),
-            config.all_bindings().map(|(_, b)| b.clone()).collect(),
-            state.runtime.load().backend_health().clone(),
-            Some(state.runtime.load().plugin_registry_arc()),
-        );
-        Some(prober.spawn())
-    } else {
-        None
-    };
+    let health_prober_handle = crate::runtime::backend_health::spawn_prober(state.clone());
 
     // Bind the MCP and admin listeners before any transport starts: a port
     // in use, a denied bind or a TLS config that does not load refuses boot
@@ -270,17 +265,21 @@ pub async fn run(state: AppState) -> Result<()> {
                 .map(|services| std::sync::Arc::clone(&services.tunnel_public_url)),
         }
     };
-    let extra_transport_handles = start_extra_transports(
-        &config.gateway.server.transports,
-        &config.plugins,
-        &config.cluster.kind,
-        &state.runtime.load().plugin_registry_arc(),
-        &extra_context,
-    )
-    .await
-    .inspect_err(|e| {
-        tracing::error!(error = %format!("{e:#}"), "an extra transport cannot start; the gateway stops");
-    })?;
+    let extra_transport_handles = {
+        // Held only for the start: each handle keeps its own plugin.
+        let registry = state.runtime.load().plugin_registry_arc();
+        start_extra_transports(
+            &config.gateway.server.transports,
+            &config.plugins,
+            &config.cluster.kind,
+            &registry,
+            &extra_context,
+        )
+        .await
+        .inspect_err(|e| {
+            tracing::error!(error = %format!("{e:#}"), "an extra transport cannot start; the gateway stops");
+        })?
+    };
 
     // Spawn transport
     let admin_shutdown_rx = shutdown_rx.clone();
@@ -413,16 +412,13 @@ pub async fn run(state: AppState) -> Result<()> {
                     info!("received SIGHUP — reloading config");
                     let prev_sha = state.config.load().canonical_sha256();
                     let outcome = reload_config(&state).await;
-                    let (success, err_msg) = match &outcome {
-                        Ok(()) => {
-                            info!("config reload successful");
-                            (true, None)
-                        }
+                    let success = outcome.is_ok();
+                    match &outcome {
+                        Ok(()) => info!("config reload successful"),
                         Err(e) => {
                             warn!("config reload failed: {e} — keeping current config");
-                            (false, Some(e.to_string()))
                         }
-                    };
+                    }
                     metrics::counter!("mcpg_config_reloads_total").increment(1);
                     // Config-reload bookend on the audit lane. The
                     // SIGHUP source label distinguishes operator-driven
@@ -443,7 +439,6 @@ pub async fn run(state: AppState) -> Result<()> {
                         mcpg_plugin_host::audit_events::config_reloaded_event(
                             "sighup",
                             success,
-                            err_msg.as_deref(),
                             Some(prev_sha.as_str()),
                             next_sha_owned.as_deref(),
                         );
@@ -613,10 +608,8 @@ pub async fn run(state: AppState) -> Result<()> {
     }
 
     // Cancel the health prober
-    if let Some(handle) = health_prober_handle {
-        handle.abort();
-        info!("binding health prober stopped");
-    }
+    health_prober_handle.abort();
+    info!("binding health prober stopped");
 
     // Cancel the admin listener (drains after MCP so operators can observe drain)
     if let Some(handle) = admin_task.task.take() {

@@ -74,6 +74,8 @@ cargo binstall model-context-protocol-gateway   # the release binaries directly
 curl -fsSL https://raw.githubusercontent.com/mcpg-dev/mcpg/main/install.sh | sh
 ```
 
+On Alpine Linux the binaries need `libgcc` (`apk add libgcc`).
+
 The container image is `ghcr.io/mcpg-dev/mcpg:<version>`. Every install path:
 [mcpg.dev/docs/install](https://mcpg.dev/docs/install).
 

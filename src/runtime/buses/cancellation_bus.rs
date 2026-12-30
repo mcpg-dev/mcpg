@@ -236,8 +236,14 @@ impl CancellationBus for BusBackedCancellationBus {
                 let tx_live = tx.clone();
                 tokio::spawn(async move {
                     use futures::StreamExt;
-                    while let Some(msg) = stream.next().await {
-                        let Ok(msg) = msg else { break };
+                    loop {
+                        // No message comes on a quiet bus: wait on the
+                        // subscriber too, so the bus subscription ends with it.
+                        let msg = tokio::select! {
+                            () = tx_live.closed() => break,
+                            msg = stream.next() => msg,
+                        };
+                        let Some(Ok(msg)) = msg else { break };
                         let Ok(event) = serde_json::from_slice::<CancellationEvent>(&msg.payload)
                         else {
                             continue;
@@ -259,7 +265,7 @@ impl CancellationBus for BusBackedCancellationBus {
                 tokio::spawn(async move {
                     let mut seen: HashSet<String> = HashSet::new();
                     // Drains for as long as the subscriber listens.
-                    while !tx_drain.is_closed() {
+                    loop {
                         match kv.list_prefix(PENDING_PREFIX, DRAIN_LIMIT).await {
                             Ok(entries) => {
                                 let mut current = HashSet::with_capacity(entries.len());
@@ -289,7 +295,10 @@ impl CancellationBus for BusBackedCancellationBus {
                                 );
                             }
                         }
-                        tokio::time::sleep(REDRAIN_INTERVAL).await;
+                        tokio::select! {
+                            () = tx_drain.closed() => return,
+                            () = tokio::time::sleep(REDRAIN_INTERVAL) => {}
+                        }
                     }
                 });
             }
@@ -451,6 +460,29 @@ mod tests {
             second.is_err(),
             "still-live key must not be re-emitted within one subscriber lifetime"
         );
+    }
+
+    #[tokio::test]
+    async fn the_backstop_is_let_go_as_soon_as_the_subscriber_ends() {
+        use crate::builtins::cluster_primitives::{MemoryBus, MemoryKv};
+        let kv = std::sync::Arc::new(MemoryKv::new());
+        let store = std::sync::Arc::downgrade(&kv);
+        let cbus =
+            BusBackedCancellationBus::new_with_backstop(std::sync::Arc::new(MemoryBus::new()), kv);
+        let rx = cbus.subscribe().await;
+        drop(cbus);
+        // The first pass is over and the drain waits for the next one.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(store.strong_count() > 0, "nothing drains the backstop");
+
+        drop(rx);
+        tokio::time::timeout(REDRAIN_INTERVAL / 2, async {
+            while store.strong_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the drain ends with its subscriber, before its next pass");
     }
 
     #[test]

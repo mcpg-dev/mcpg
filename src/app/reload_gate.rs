@@ -119,8 +119,10 @@ pub(crate) mod probe {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use mcpg_cluster_api::ClusterBackend;
     use mcpg_plugin_host::PluginRegistry;
     use mcpg_plugin_protocol::audit::{AuditError, AuditEvent, AuditReceipt, AuditSink};
+    use mcpg_plugin_protocol::transport::Transport;
     use mcpg_plugin_protocol::{PluginManifest, PluginTier};
     use tokio::sync::Notify;
 
@@ -134,10 +136,27 @@ pub(crate) mod probe {
         pub(crate) watching: AtomicBool,
         /// One sink for each registry a reload built, in order.
         sinks: std::sync::Mutex<Vec<Arc<BufferedSink>>>,
+        /// Makes the cluster coordinator of each registry a reload builds,
+        /// where the config asks for one.
+        pub(crate) coordinator: std::sync::OnceLock<fn() -> Arc<dyn ClusterBackend>>,
+        /// A transport that each registry a reload builds gets.
+        pub(crate) transport: std::sync::OnceLock<Arc<dyn Transport>>,
     }
 
     impl ReloadProbe {
-        pub(crate) fn watch(&self, registry: &mut PluginRegistry) {
+        pub(crate) fn watch(&self, registry: &mut PluginRegistry, single_node: bool) {
+            if let Some(coordinator) = self.coordinator.get()
+                && !single_node
+            {
+                registry
+                    .register_cluster_backend(coordinator(), PluginTier::Native)
+                    .expect("register the test coordinator");
+            }
+            if let Some(transport) = self.transport.get() {
+                registry
+                    .register_transport(transport.clone(), PluginTier::Native)
+                    .expect("register the test transport");
+            }
             if self.watching.load(Ordering::SeqCst) {
                 let sink = Arc::new(BufferedSink::new());
                 registry

@@ -5,6 +5,7 @@
 //! can expose to operators.
 
 use dashmap::DashMap;
+use mcpg_plugin_protocol::manifest::HealthProbeDecl;
 use serde::Serialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -75,60 +76,70 @@ pub fn new_health_map(bindings: &[BackendConfig]) -> BackendHealthMap {
 // Prober
 // ---------------------------------------------------------------------------
 
-/// Background task that periodically probes each binding's backend health.
-pub struct BackendHealthProber {
-    config: HealthCheckConfig,
-    bindings: Vec<BackendConfig>,
-    health_map: BackendHealthMap,
-    /// Plugin registry, consulted by `kind` for a manifest-declared
-    /// [`BackendProfile`](mcpg_plugin_protocol::manifest::BackendProfile)
-    /// health-probe declaration. When a binding's kind declares a profile,
-    /// the declaration drives the probe; otherwise the prober falls back to
-    /// the per-kind match. `None` (or a kind that declares nothing) is
-    /// always the case today, so the fallback path is the live one.
-    registry: Option<Arc<mcpg_plugin_host::PluginRegistry>>,
+/// How the backend of one binding is probed.
+struct BackendProbe {
+    binding: String,
+    probe: HealthProbeDecl,
+    /// The connection URL of the backend.
+    target: Option<String>,
 }
 
-impl BackendHealthProber {
-    pub fn new(
-        config: HealthCheckConfig,
-        bindings: Vec<BackendConfig>,
-        health_map: BackendHealthMap,
-        registry: Option<Arc<mcpg_plugin_host::PluginRegistry>>,
+/// The bindings of one runtime: how each is probed, and what the probes
+/// found. A runtime has its own, so a round that a reload overtakes reports
+/// to the runtime that it read the bindings from.
+#[derive(Clone)]
+pub struct BackendHealth {
+    probes: Arc<[BackendProbe]>,
+    map: BackendHealthMap,
+}
+
+impl BackendHealth {
+    pub(crate) fn new(
+        bindings: &[BackendConfig],
+        registry: &mcpg_plugin_host::PluginRegistry,
     ) -> Self {
         Self {
-            config,
-            bindings,
-            health_map,
-            registry,
+            probes: bindings
+                .iter()
+                .map(|binding| BackendProbe::new(binding, registry))
+                .collect(),
+            map: new_health_map(bindings),
         }
     }
 
-    /// Spawn the background health-check task. Returns a JoinHandle.
-    pub fn spawn(self) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(async move {
-            self.run().await;
-        })
+    pub fn map(&self) -> &BackendHealthMap {
+        &self.map
     }
+}
 
-    async fn run(&self) {
-        let interval = Duration::from_millis(self.config.interval_ms);
-        let mut tick = tokio::time::interval(interval);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
+/// Probe the backends of the runtime that serves, one round each
+/// `health_check.interval_ms`. A round holds neither the runtime nor its
+/// plugins, so a reload frees the ones it replaces.
+pub(crate) fn spawn_prober(state: crate::app::AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         loop {
-            tick.tick().await;
-            self.probe_all().await;
+            let started = tokio::time::Instant::now();
+            let config = state.config.load().gateway.server.health_check.clone();
+            if config.enabled {
+                let health = state.runtime.load().backend_health().clone();
+                health.probe_all(&config).await;
+            }
+            let interval = Duration::from_millis(config.interval_ms.max(1));
+            tokio::time::sleep_until(started + interval).await;
         }
-    }
+    })
+}
 
-    async fn probe_all(&self) {
-        for binding in &self.bindings {
+impl BackendHealth {
+    /// Probe each binding once.
+    pub(crate) async fn probe_all(&self, config: &HealthCheckConfig) {
+        let timeout = Duration::from_millis(config.timeout_ms);
+        for probe in self.probes.iter() {
             let start = Instant::now();
-            let probe_result = self.probe_binding(binding).await;
+            let probe_result = probe.run(timeout).await;
             let latency = start.elapsed();
 
-            let mut entry = self.health_map.entry(binding.name.clone()).or_default();
+            let mut entry = self.map.entry(probe.binding.clone()).or_default();
 
             entry.last_check = Some(Instant::now());
             entry.latency_ms = Some(latency.as_millis() as u64);
@@ -137,19 +148,19 @@ impl BackendHealthProber {
                 ProbeResult::Success => {
                     entry.consecutive_failures = 0;
                     entry.last_success = Some(Instant::now());
-                    if latency.as_millis() as u64 > self.config.degraded_latency_threshold_ms {
+                    if latency.as_millis() as u64 > config.degraded_latency_threshold_ms {
                         entry.status = HealthStatus::Degraded;
-                        debug!(backend = %binding.name, latency_ms = latency.as_millis(), "binding health: degraded (slow)");
+                        debug!(backend = %probe.binding, latency_ms = latency.as_millis(), "binding health: degraded (slow)");
                     } else {
                         entry.status = HealthStatus::Healthy;
                     }
                 }
                 ProbeResult::Failure(reason) => {
                     entry.consecutive_failures += 1;
-                    if entry.consecutive_failures >= self.config.unhealthy_threshold {
+                    if entry.consecutive_failures >= config.unhealthy_threshold {
                         entry.status = HealthStatus::Unhealthy;
                         warn!(
-                            backend = %binding.name,
+                            backend = %probe.binding,
                             failures = entry.consecutive_failures,
                             reason = %reason,
                             "binding health: unhealthy"
@@ -164,7 +175,7 @@ impl BackendHealthProber {
             }
 
             metrics::gauge!("mcpg_binding_health_status",
-                "binding" => binding.name.clone(),
+                "binding" => probe.binding.clone(),
                 "status" => entry.status.to_string(),
             )
             .set(match entry.status {
@@ -175,70 +186,58 @@ impl BackendHealthProber {
             });
         }
     }
-
-    async fn probe_binding(&self, binding: &BackendConfig) -> ProbeResult {
-        let timeout = Duration::from_millis(self.config.timeout_ms);
-
-        // Generic path: when the binding's kind declares a manifest
-        // `BackendProfile.health_probe`, honour the declaration. First-party
-        // plugins now declare these profiles, so this generic
-        // `probe_from_declaration` path is the live one.
-        if let Some((kind, spec)) = crate::backends::binding_kind_and_spec(&binding.backend, false)
-            && let Some(profile) = self
-                .registry
-                .as_ref()
-                .and_then(|r| r.backend_profile(&kind))
-        {
-            return probe_from_declaration(&profile.health_probe, &spec, timeout).await;
-        }
-
-        // The trailing match handles a binding whose kind declares no probe:
-        // `http` with its plugin not loaded (url-probe) and `pipeline` (Skip —
-        // health is aggregated from its steps).
-        match binding.backend.kind.as_str() {
-            "http" => match binding.backend.spec.get("url").and_then(|v| v.as_str()) {
-                Some(u) => probe_http(u, timeout).await,
-                None => ProbeResult::Skip,
-            },
-            _ => ProbeResult::Skip,
-        }
-    }
 }
 
-/// Execute a manifest-declared health probe against a resolved binding
-/// spec. The declaration — not the kind — selects the prober; the spec
-/// supplies the resolved connection target. `Skip` / `Plugin` are
-/// advisory-unknown for now (no standing connection to probe generically).
-async fn probe_from_declaration(
-    decl: &mcpg_plugin_protocol::manifest::HealthProbeDecl,
-    spec: &serde_json::Value,
-    timeout: Duration,
-) -> ProbeResult {
-    use mcpg_plugin_protocol::manifest::HealthProbeDecl;
-    // The connection URL lives under the conventional `url` field; a few
-    // backends name it `endpoint` (e.g. soap). Trying both keeps the gateway
-    // kind-agnostic instead of enumerating kinds.
-    let target = spec
-        .get("url")
-        .or_else(|| spec.get("endpoint"))
-        .and_then(serde_json::Value::as_str);
-    match decl {
-        HealthProbeDecl::Skip | HealthProbeDecl::Plugin => ProbeResult::Skip,
-        HealthProbeDecl::Tcp => match target {
-            // Strip any `scheme://` so a plain `host:port` reaches the TCP probe
-            // (e.g. `ldap://host:389`).
-            Some(url) => {
-                let host_port = url.rsplit_once("://").map_or(url, |(_, rest)| rest);
+impl BackendProbe {
+    /// The probe that the manifest of the binding's kind declares. `http`
+    /// without its plugin is probed at its URL; any other kind without a
+    /// declaration is not probed (a `pipeline` has the health of its steps).
+    fn new(binding: &BackendConfig, registry: &mcpg_plugin_host::PluginRegistry) -> Self {
+        let kind_and_spec = crate::backends::binding_kind_and_spec(&binding.backend, false);
+        let probe = match &kind_and_spec {
+            Some((kind, _)) => match registry.backend_profile(kind) {
+                Some(profile) => profile.health_probe,
+                None if kind == "http" => HealthProbeDecl::Http {
+                    path: String::new(),
+                },
+                None => HealthProbeDecl::Skip,
+            },
+            None => HealthProbeDecl::Skip,
+        };
+        // The connection URL lives under the conventional `url` field; a few
+        // backends name it `endpoint` (e.g. soap). Trying both keeps the
+        // gateway kind-agnostic instead of enumerating kinds.
+        let target = kind_and_spec.and_then(|(_, spec)| {
+            spec.get("url")
+                .or_else(|| spec.get("endpoint"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+        Self {
+            binding: binding.name.clone(),
+            probe,
+            target,
+        }
+    }
+
+    /// `Skip` / `Plugin` are advisory-unknown (no standing connection to
+    /// probe generically).
+    async fn run(&self, timeout: Duration) -> ProbeResult {
+        let Some(target) = self.target.as_deref() else {
+            return ProbeResult::Skip;
+        };
+        match &self.probe {
+            HealthProbeDecl::Skip | HealthProbeDecl::Plugin => ProbeResult::Skip,
+            // Strip any `scheme://` so a plain `host:port` reaches the TCP
+            // probe (e.g. `ldap://host:389`).
+            HealthProbeDecl::Tcp => {
+                let host_port = target.rsplit_once("://").map_or(target, |(_, rest)| rest);
                 probe_tcp(host_port, timeout).await
             }
-            None => ProbeResult::Skip,
-        },
-        HealthProbeDecl::Http { path } => match target {
-            Some(base) => {
-                probe_http(&format!("{}{}", base.trim_end_matches('/'), path), timeout).await
+            HealthProbeDecl::Http { path } => {
+                probe_http(&format!("{}{path}", target.trim_end_matches('/')), timeout).await
             }
-            None => ProbeResult::Skip,
-        },
+        }
     }
 }
 
