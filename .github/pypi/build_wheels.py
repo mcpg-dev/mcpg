@@ -79,6 +79,21 @@ _BIN = Path(__file__).resolve().parent / "bin"
 _EXE = ".exe" if sys.platform == "win32" else ""
 
 
+def _no_libgcc():
+    """Whether this is Alpine Linux without the library the binaries link."""
+    if not Path("/etc/alpine-release").exists():
+        return False
+    try:
+        import ctypes
+
+        ctypes.CDLL("libgcc_s.so.1")
+    except ImportError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
 def _run(name):
     exe = _BIN / (name + _EXE)
     if not exe.exists():
@@ -89,6 +104,9 @@ def _run(name):
     env["PATH"] = str(_BIN) + os.pathsep + env.get("PATH", "")
     if sys.platform == "win32":
         return subprocess.call([str(exe), *sys.argv[1:]], env=env)
+    if _no_libgcc():
+        sys.stderr.write(f"{name}: needs libgcc to start — on Alpine Linux: apk add libgcc\\n")
+        return 1
     os.execve(str(exe), [str(exe), *sys.argv[1:]], env)
 
 
