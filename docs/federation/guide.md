@@ -23,8 +23,8 @@ your prefixes, tagged with their source in `_meta`, and enforce *your*
 governance. A `tools/call` (or resource read / prompt get) for a federated
 capability is dispatched to the owning upstream over a **per-client satellite
 connection** and the result returned. Upstream `list_changed` notifications are
-forwarded to your clients, `resources/updated` for a federated resource comes
-from polling it, and upstream progress is passed through to the caller. MCPG
+forwarded to your clients, and `resources/updated` for a federated resource
+comes from polling it. Upstream progress is not relayed to the caller. MCPG
 speaks MCP `2026-07-28` to every upstream.
 
 ```
@@ -1134,8 +1134,9 @@ subscriber leaving stops it. Polling runs under the gateway's machine
 identity — per-caller upstream resources are not poll-watchable.
 
 ### Progress and client input
-Upstream `notifications/progress` is forwarded to the caller, correlated to
-the client's own progress token. MCPG advertises no client capabilities to an
+The caller's progress token travels to the upstream as `_meta.progressToken`,
+but the upstream's `notifications/progress` frames are not relayed to the
+caller. MCPG advertises no client capabilities to an
 upstream (except the MCP Apps extension when configured), and a
 server-to-client request an upstream sends is declined.
 

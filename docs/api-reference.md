@@ -86,7 +86,7 @@ Every request carries its client context in `params._meta`:
 | `io.modelcontextprotocol/clientInfo` | Optional. `{ "name": …, "version": … }` |
 | `io.modelcontextprotocol/clientCapabilities` | Required. The client's capabilities; the gateway reads `elicitation` and `extensions`, and ignores a `roots` or `sampling` declaration |
 | `io.modelcontextprotocol/logLevel` | Accepted and ignored: the gateway sends no `notifications/message` |
-| `progressToken` | Optional. Progress token for the request (unprefixed, as the spec defines it) |
+| `progressToken` | Optional. Progress token for the request (unprefixed, as the spec defines it). A pipeline reports its `progress` steps; a backend reports nothing. See [Per-request stream](#per-request-stream-toolscall) |
 
 Any other key under a reserved prefix (one whose second label is
 `modelcontextprotocol` or `mcp`, such as `io.modelcontextprotocol/`) that the
@@ -355,6 +355,11 @@ accepts it: each notification as an SSE `message` event, in order, then the
 JSON-RPC response frame, then the stream closes. A call that emits nothing
 answers inline. SSE events carry no `id:`; a broken stream is not resumed, and
 the client issues the request again.
+
+The stream starts when the call is done. So the client gets the notifications
+together with the result, and not while the tool works. A tool that is not a
+pipeline can send one notification for its start and one for its end
+(`progress` 0 and 1 of `total` 1). When such a call is fast, they can be missing.
 
 ### `subscriptions/listen`
 

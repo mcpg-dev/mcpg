@@ -17,60 +17,6 @@ pub(super) fn execute_http_request(
     .call_blocking(request, plugin_registry)
 }
 
-/// Streaming counterpart of [`execute_http_request`]. Routes
-/// non-LLM HTTP backend calls through the binding plugin's
-/// `execute_streaming` override so the plugin can emit per-chunk
-/// `BackendChunk::Progress` events for chunked / SSE / no-
-/// Content-Length upstreams.
-///
-/// Only invoked when the dispatcher gate decided the call is
-/// streaming-eligible (HTTP route + `progressToken` set + active
-/// session). Buffered upstreams (Content-Length set on the response)
-/// emit a single Done at the plugin layer, so the wire-level
-/// behaviour matches the buffered path for "small" replies.
-pub(super) async fn execute_http_request_streaming(
-    profile: &str,
-    request: &BackendInvocationRequest,
-    network_profiles: &std::collections::BTreeMap<String, NetworkToolRuntimeConfig>,
-    plugin_registry: Option<&std::sync::Arc<mcpg_plugin_host::PluginRegistry>>,
-    delivery_bus: &Arc<dyn crate::runtime::delivery_bus::DeliveryBus>,
-    progress_token: &serde_json::Value,
-) -> ToolCallResult {
-    let kind = "http";
-    if let Some(cancelled) = early_cancel_check(request, profile, kind) {
-        return cancelled;
-    }
-    if !network_profiles.contains_key(profile) {
-        return missing_profile_result(request, profile, "network");
-    }
-
-    let plugin = match plugin_registry.and_then(|r| r.backend(kind)) {
-        Some(p) => p,
-        None => {
-            return ToolCallResult {
-                content: vec![ToolContent::text(format!(
-                    "HTTP streaming execution for '{}' failed: HTTP backend plugin not registered",
-                    request.tool_name
-                ))],
-                structured_content: None,
-                is_error: true,
-                meta: None,
-            };
-        }
-    };
-
-    execute_binding_plugin_streaming(
-        kind,
-        profile,
-        request,
-        plugin.as_ref(),
-        delivery_bus,
-        progress_token,
-        plugin_registry,
-    )
-    .await
-}
-
 pub(super) fn prepare_http_call_request(
     call_mode: HttpCallMode,
     arguments: Value,

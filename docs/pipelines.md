@@ -262,6 +262,10 @@ go to the gateway's own logging (stderr, file) and OpenTelemetry. A
 Emits a `notifications/progress`. Silently skipped when the inbound request
 carried no `progressToken`.
 
+Only a pipeline reports progress of its work. The client gets the messages
+together with the result, before it, and not while the pipeline runs. A backend
+sends no progress and no partial result to the client.
+
 ```yaml
 - kind: progress
   id: "halfway"

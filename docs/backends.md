@@ -829,7 +829,8 @@ bindings forward a raw spec to the plugin, which owns the per-kind schema.
 
 Each LLM kind requires its cdylib declared in `plugins[]`. See the LLM
 backend plugin docs under `libs/plugins/backend/llms/` for per-kind config
-(model, API key via `cred://`, generation parameters, streaming).
+(model, API key via `cred://`, generation parameters). The client gets the
+complete reply of the model as one result.
 
 ---
 

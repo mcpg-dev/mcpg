@@ -2059,34 +2059,9 @@ impl GatewayRuntime {
                         }
                     }
                 } else {
-                    // Route through the
-                    // streaming dispatcher when the call is
-                    // eligible. LLM bindings always stream
-                    // when a progressToken is set; non-LLM
-                    // bindings (HTTP today, more later)
-                    // stream only when the caller opted in
-                    // via progressToken AND the route shape
-                    // points at a backend that overrides
-                    // BackendPlugin::execute_streaming. The
-                    // gate factors into is_streaming_route
-                    // so adding NATS/Kafka/SQL Progress
-                    // support is one match-arm flip.
-                    let is_streaming_route = matches!(
-                        route,
-                        crate::backends::BackendInvocationRoute::LlmRequest { .. }
-                            | crate::backends::BackendInvocationRoute::NetworkJsonCall { .. }
-                            | crate::backends::BackendInvocationRoute::NetworkQueryCall { .. }
-                    );
-                    let stream_eligible = is_streaming_route
-                        && execution_request.progress_token.is_some()
-                        && execution_request.context.session_id.is_some();
                     // Idempotency RESERVE — atomic
                     // claim of the slot just before
-                    // dispatch. Streaming-eligible
-                    // calls are included: the gateway accumulates
-                    // the assembled `BackendResponse`
-                    // when the stream completes and
-                    // caches it as a unary envelope.
+                    // dispatch.
                     // Hits found here are the result
                     // of a peek-miss-then-record-
                     // appeared race; we still honour
@@ -2224,16 +2199,10 @@ impl GatewayRuntime {
                             .client_capabilities
                             .supports_elicitation_url()
                         && request_context.connect_link.open();
-                    let mut result = if stream_eligible {
-                        self.execution_dispatcher
-                            .dispatch_tool_call_streaming(route, &execution_request, snapshot)
-                            .boxed()
-                            .await
-                    } else {
-                        self.execution_dispatcher
-                            .dispatch_tool_call_async(route, &execution_request, snapshot)
-                            .await
-                    };
+                    let mut result = self
+                        .execution_dispatcher
+                        .dispatch_tool_call_async(route, &execution_request, snapshot)
+                        .await;
                     self.usage_charger()
                         .charge(request_context, &params.name, &mut result)
                         .await;
@@ -2345,9 +2314,7 @@ impl GatewayRuntime {
                     // we miss a dedupe, not a
                     // double-dispatch).
                     //
-                    // When this
-                    // call streamed, the assembled
-                    // envelope sitting in
+                    // The envelope sitting in
                     // `final_envelope` may exceed the
                     // gateway's payload cap
                     // (`PAYLOAD_CAPTURE_CAP_BYTES`,
@@ -2445,31 +2412,6 @@ impl GatewayRuntime {
                                     error = %err,
                                     "idempotency complete failed; replay will not be served from cache",
                                 );
-                            } else if stream_eligible {
-                                // Dedicated audit
-                                // event when a stream
-                                // assembly successfully
-                                // lands in the cache.
-                                // Lets operators see
-                                // streaming-replay
-                                // hit-rates.
-                                let _ = self
-                                    .emit_idempotency_audit(
-                                        "mcpg.idempotency.stream_completion_cached",
-                                        request_context,
-                                        &params.name,
-                                        serde_json::json!({
-                                            "key_hash": idempotency::key_hash_hex(key),
-                                            "bytes": envelope_bytes.unwrap_or(0),
-                                        }),
-                                    )
-                                    .boxed()
-                                    .await;
-                                metrics::counter!(
-                                    "mcpg_idempotency_stream_completion_cached_total",
-                                    "tool" => params.name.clone(),
-                                )
-                                .increment(1);
                             }
                         }
                     }

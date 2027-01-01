@@ -892,7 +892,6 @@ Approximate emission rate at typical workloads (per client-second):
 | Idle client | 0 |
 | Active tool calls (1 RPS) | ~3 (allowed + chain entries + completed + backend executed) |
 | Pipeline-heavy (1 RPS) | ~6–8 (started, per-step, completed) |
-| LLM streaming (1 RPS, 50 chunks) | ~50 (one progress event per chunk if `progress` is on) |
 
 For a 1k-RPS gateway, expect **~3k–8k audit events/sec** sustained
 on the all-default config. JSONL line size averages 800 bytes, so

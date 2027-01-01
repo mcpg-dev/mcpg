@@ -2367,7 +2367,15 @@ async fn reported_usage_leaves_the_result_for_the_charge() {
             backend_profile: None,
         },
     };
-    let mut result = execute_binding_plugin("usage.chat", "p", &sample_request(), &plugin, None);
+    let mut result = PluginCall {
+        kind: "usage.chat",
+        profile: "p",
+        request: &sample_request(),
+        plugin: &plugin,
+        plugin_registry: None,
+        reply: PluginReply::Binding,
+    }
+    .run_blocking();
     assert_eq!(
         result.structured_content,
         Some(serde_json::json!({"text": "hi"}))
